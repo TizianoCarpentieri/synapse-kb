@@ -8,14 +8,15 @@ remote CI success, model accuracy or independent validation.
 Windows 11 Home (10.0.26200), 20 logical processors, Python 3.13.3, SQLite
 3.49.1 with FTS5, pypdf 6.21.1 (the pinned version), build 1.3.0. The suite
 was also run with Python 3.11.9 (SQLite 3.45.1) and Python 3.12.10 on the same
-machine. The 0.3.0a1 record was taken in a Linux container; Linux and macOS
-were not re-run for 0.4.
+machine, and on Ubuntu under WSL2 (Linux 6.6, Python 3.12.3, SQLite 3.45.1)
+from a clean export of the commit, together with the portable build, the demo
+script and the public-file audit. macOS was not run.
 
 ## Observed results
 
 | Check | Result |
 |---|---|
-| Full unittest suite | 219 tests passed, about 36 s, also with ResourceWarning as error; passed on Python 3.11.9, 3.12.10 and 3.13.3 |
+| Full unittest suite | 219 tests passed, about 36 s, also with ResourceWarning as error; passed on Python 3.11.9, 3.12.10 and 3.13.3 on Windows and on Python 3.12.3 on Linux (22 s) |
 | Tests added in 0.4 | 98: census extractors and inventories, completeness, question hints, wikilink references (`tests/test_overview.py`); lenses, study batches, recording, coverage, evidence states, inventories, insights, commands, MCP (`tests/test_readings.py`); one MCP subscription test |
 | Rules checked by removal | Six rules removed one at a time (quotes in a wikilink target; wikilinks only in note files; the name threshold; `moved` against `relocated`; a missing derived text; the comparison of recorded bytes with the quote): each removal made at least one test fail |
 | Synthetic demo | 2/2 expected cross-file targets within the first six candidates; a counting question gets a count with its coverage; a recording with words that are not in the passage saves nothing |
@@ -32,8 +33,9 @@ were not re-run for 0.4.
 
 ## Not run / not established
 
-- GitHub Actions for this branch: it has not been pushed. Linux and macOS are
-  therefore unverified for 0.4.
+- GitHub Actions had not run on this commit when this record was written.
+  macOS is therefore unverified for 0.4, and Linux was checked on one local
+  distribution, not on the CI image.
 - The new MCP tools with the official SDK client or any MCP host; only raw
   JSON-RPC was exercised. Protocol revision 2026-07-28.
 - A reading made by an agent in a real host from the generated AGENTS.md
