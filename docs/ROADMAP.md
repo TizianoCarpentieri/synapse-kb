@@ -17,6 +17,26 @@
 - Better calibrated linking, multilingual cues, scoped authority and collision cases.
 - Complete English localization and actionable terminal onboarding errors.
 
+## The view from above: what is deliberately not there yet
+
+- Import of readings (`letture.json`) into another workspace, with the same
+  rules as note import: union by content address, revocation wins, quotes
+  re-checked against the receiving index.
+- Batch claims, so that several readers can work through one lens without
+  receiving the same passages.
+- `capture`: adding a dated text (a conversation, a journal entry) as a new
+  source through the tool, so that the owner's own words enter the collection
+  with a date instead of being summarised by someone else.
+- A YAML subset for nested front matter; cue and date patterns for more
+  languages; names that capitalisation does not mark.
+- A check that a recorded fact is supported by its quote, made by a second
+  reader and stored as that reader's verdict: a proposing layer, never a
+  replacement for the equality check.
+- Measured extraction quality per model and lens, and the insight test with
+  owners' answers (EVALUATION.md).
+- Reports for a person who does not use a terminal: the map and the readings
+  as one page they can open, with every count linked to its rows.
+
 ## Evidence for adoption
 
 - Independent edge annotations and held-out agent A/B evaluations.

@@ -71,8 +71,13 @@ root guide saying there is no procedure.
 `consult "words of the question"`, follow any guidance it shows (ask the user
 what it says to establish), read related evidence that could change the
 answer, and answer with the path and reference of what you read. Do not report
-success because files were written. Mention `WORKSPACE/_atlas/visuals/graph.html`
-(open in a browser) and the `obsidian` folder beside it.
+success because files were written. Then run `overview` and tell the user in
+two or three sentences what the collection holds and what could not be read;
+questions about the whole ("how many", "which ones", "what is missing") are
+answered from it, never from search results. Mention
+`WORKSPACE/_atlas/panorama.md` (the same map as a file),
+`WORKSPACE/_atlas/visuals/graph.html` (open in a browser) and the `obsidian`
+folder beside it.
 
 **Step 8 — hand over.** For everyday use the user opens the WORKSPACE folder
 with their agent in a new session; its AGENTS.md explains consulting. A host
@@ -90,6 +95,10 @@ Keep Italian CLI compatibility and English aliases. Preserve H1–H6 and context
 explicit continuation cursors, coverage gaps and source verification.
 A layer that ranks or proposes may be heuristic; a layer that states a reference,
 quote, hash or binding must be checkable by equality (docs/EVOLUTION.md).
+A count is the number of rows that can each be read back in a source, and is
+returned with what it was counted on. A fact recorded by a reader quotes words
+that are in its passage; what it says stays attributed, proposed and revocable
+(docs/OVERVIEW.md).
 Keep automatic graph candidates separate from durable manual observations.
 After relevant code changes run `python pack.py`, `python -m unittest discover -v`
 and `python scripts/evaluate_demo.py`. Run `python scripts/benchmark.py scale`

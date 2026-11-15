@@ -11,6 +11,11 @@ derived note/manual links. `reconcile.py` decides where a binding points after
 a source changed. `relations.py` types cue sentences and recognises stated
 references. `guides.py` returns the owner's guidance for a path; `consult.py` chains search,
 section reading, related evidence and guidance into one call.
+`census.py` records, while a source is indexed, what its text states: fields,
+links, dates, candidate names and relation cues, each with its byte range.
+`overview.py` counts and lists those rows and computes what a count was made
+on. `readings.py` owns lenses, the ledger of passages read, facts with
+verified quotes, and insights. See [OVERVIEW.md](OVERVIEW.md).
 `events.py` is the append-only journal. `mcp_server.py` exposes the
 CLI operations over MCP stdio. `visuals.py` produces offline snapshots.
 `workspace.py` and `cli.py` implement setup, configuration and command routing.
@@ -29,9 +34,15 @@ patching and embedded alternative CLI implementations have been removed.
 | guides/<path>/GUIDE.md | The owner's guidance per folder or document; in the workspace, never in sources |
 | sources / nodes / search | Derived index with hashes and provenance |
 | dependencies | Rebuildable heuristic candidates |
+| census | Derived from the normalized text, per source; rebuilt when a source changes |
 | shared_notes | Durable observations with body, author, status, date and expiry |
 | manual_edges / note_links | Derived from durable notes and validated bindings |
+| lenses / lens_history | The owner's definitions of what to extract; every version kept |
+| lens_reads | Durable ledger: which passage text (path and hash) was declared read under which lens |
+| facts / subject_aliases | Durable readings: attributed, proposed or confirmed, revocable; each quote stored with path, byte range and hash |
+| insights / reactions | Durable conclusions citing facts, with the coverage at the time and the owner's answers |
 | memory.json / appunti_condivisi.md | Generated backups/views; not independently authoritative |
+| panorama.md / letture.json / letture.md | Generated views of the census and of readings; not independently authoritative |
 | visuals/ | Bounded snapshots containing source excerpts; private by default |
 
 A manual binding records source path, full SHA-256, byte range, passage hash,
@@ -43,8 +54,24 @@ proposal with a similarity figure and named changes; a person accepts it and
 the earlier binding is kept in the note's history. Otherwise the binding stays
 stale. Similarity never activates a binding: see EVOLUTION.md for the measurement.
 
-Every index build, graph build and memory mutation appends a row to `events`
-in the same transaction. Each row hashes its predecessor.
+A fact does not point at a node. It stores, for each quote, the source path,
+the source hash, the byte range and the quoted text. Whenever facts are
+counted or listed each quote is read again from the derived text, through the
+same checked read as `read`: at the recorded bytes of the same file
+(`exact`), under the same heading path elsewhere (`relocated`), under other
+headings (`moved`), or nowhere (`lost`). The same source hash alone is not
+trusted, because byte ranges belong to the derived text and a different
+extractor moves them. Only the first two states count. The reading ledger
+is keyed by path and hash of the passage text, so re-indexing, which changes
+node numbers, changes nothing, and an edited passage is unread again.
+
+A census row is deleted and written again with its source, in the index
+transaction. Rows are counted with SQL and listed after their text has been
+read back from the normalized file and compared with the stored digest.
+
+Every index build, graph build, memory mutation, lens definition, recording,
+insight and answer appends a row to `events` in the same transaction. Each row
+hashes its predecessor.
 
 Graph rebuilding clears only derived dependencies and link tables. It never
 deletes notes. Revocation disables note injection and its manual relationships.

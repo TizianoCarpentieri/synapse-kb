@@ -1,0 +1,28 @@
+{
+  "purpose": "The rules a manual states and what limits each of them: exceptions, prerequisites, scope, later notices.",
+  "kinds": {
+    "rule": {
+      "description": "A statement of what applies: a term, a window, an obligation. Subject: the thing it governs.",
+      "attributes": {"applies_to": null}
+    },
+    "limit": {
+      "description": "A sentence that restricts, conditions or replaces a rule. Subject: the rule it limits.",
+      "attributes": {
+        "type": ["exception", "prerequisite", "scope", "superseded"],
+        "applies_to": null
+      }
+    },
+    "open_point": {
+      "description": "Two passages that give different values for the same rule, or a rule that refers to something not found.",
+      "attributes": {}
+    }
+  },
+  "questions": [
+    "Which rules have at least one exception, and which have none recorded?",
+    "Which limits are stated in a different document from the rule?"
+  ],
+  "instructions": "Name a rule the way its heading does. A limit quotes the limiting sentence and, when it is in another document, also the rule it limits.",
+  "boundaries": "Record what the documents state. Do not decide which of two conflicting versions is in force: record the conflict as an open point.",
+  "order": "path",
+  "min_support": 2
+}

@@ -3,11 +3,12 @@
 **Trova la regola. Segui l'eccezione. Conserva la prova.**
 
 Una cartella di documenti diventa consultabile da un agente LLM attraverso
-struttura, ricerca locale, collegamenti candidati e appunti condivisi.
-L'agente ti guida nella configurazione: documenti già esistenti o nuova raccolta,
-regole personalizzate oppure comportamento predefinito.
+struttura, ricerca locale, collegamenti candidati, conteggi sull'intera
+raccolta e appunti condivisi. L'agente ti guida nella configurazione:
+documenti già esistenti o nuova raccolta, regole personalizzate oppure
+comportamento predefinito.
 
-Versione **alpha 0.3.0a1**. Il progetto funziona come strumento locale; il vantaggio
+Versione **alpha 0.4.0a1**. Il progetto funziona come strumento locale; il vantaggio
 sulla qualità delle risposte richiede ancora un confronto indipendente.
 
 ## Avvio con l'agente
@@ -39,6 +40,38 @@ Copia un riferimento completo del risultato e leggilo con
 `python atlas.py leggi RIFERIMENTO --workspace workspaces/demo --vicini 1`.
 Apri `workspaces/demo/_atlas/visuals/graph.html` per vedere il grafo offline.
 
+## Domande sull'insieme: la vista dall'alto
+
+Una ricerca restituisce i passaggi che contengono le parole. «Quanti», «quali»,
+«tutti quelli che», «cosa manca» non hanno un passaggio che risponde: la
+risposta è una proprietà dell'intera raccolta.
+
+```sh
+python atlas.py panorama --workspace workspaces/demo
+python atlas.py panorama relazioni exception --workspace workspaces/demo
+python atlas.py consulta "how many products have exceptions" --workspace workspaces/demo
+```
+
+- `panorama` è la mappa: cartelle, titoli, i metadati, i collegamenti e le
+  date che i documenti dichiarano, nomi e formule di eccezione candidati. Ogni
+  conteggio è un numero di righe, ogni riga si rilegge nella fonte, e ogni
+  risposta inizia dicendo su cosa è stato contato e cosa non è stato letto.
+  La mappa è anche in `_atlas/panorama.md`.
+- `studia LENTE` serve a ciò che nessun documento dichiara a parole (chi sono
+  le persone di un diario, cosa ritorna, cosa è cambiato negli anni). Una
+  lente dice cosa estrarre; l'agente legge i passaggi nell'ordine in cui lo
+  strumento li consegna e registra i fatti con le parole esatte del testo. Una
+  citazione che non è nel passaggio viene rifiutata. Lo strumento ricorda
+  cosa è stato letto: un conteggio su una lettura parziale è dichiarato
+  parziale.
+- `sintesi` conserva una conclusione insieme ai fatti che la sostengono, a
+  quelli che la contraddicono, a come è stato cercato il contrario e alla
+  risposta della persona che riguarda. È una lettura datata e firmata, non
+  una verità sulla persona.
+
+I tre livelli e ciò che ciascuno può garantire sono descritti in
+[docs/OVERVIEW.md](docs/OVERVIEW.md). Lenti di esempio in `examples/lenses/`.
+
 ## I tuoi documenti
 
 ```sh
@@ -65,5 +98,14 @@ hanno autore, stato e data, possono scadere o essere revocati e non diventano
 automaticamente regole autorevoli. Il modello scelto può ricevere i testi letti
 dai tool: indicizzazione locale e conversazione interamente locale sono cose diverse.
 
-Per i dettagli: [comandi](docs/CLI.md), [limiti](docs/LIMITATIONS.md),
-[verifiche](docs/EVALUATION.md), [passi prima del push](docs/PUBLISHING.md).
+I conteggi di campi, collegamenti e date sono esatti: contano ciò che è
+scritto. Nomi e formule di relazione sono riconosciuti da schemi e sono
+indicati come candidati. I fatti registrati con una lente sono la lettura di
+chi li ha registrati: lo strumento verifica che le parole citate siano nel
+passaggio, non che il fatto ne discenda, né che nulla sia stato tralasciato.
+Una lettura di documenti personali o professionali non è il parere di un
+professionista.
+
+Per i dettagli: [comandi](docs/CLI.md), [vista dall'alto](docs/OVERVIEW.md),
+[limiti](docs/LIMITATIONS.md), [verifiche](docs/EVALUATION.md),
+[passi prima del push](docs/PUBLISHING.md).

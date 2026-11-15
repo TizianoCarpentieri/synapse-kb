@@ -2,17 +2,19 @@
 
 **Find the rule. Follow the exception. Keep the evidence.**
 
-Local document navigation, dependency candidates and shared observations for
-LLM agents with filesystem and terminal access. Start with a folder you already
-have; let your agent guide the setup and apply your own working rules.
+Local document navigation, dependency candidates, counts over the whole
+collection and shared observations for LLM agents with filesystem and terminal
+access. Start with a folder you already have; let your agent guide the setup
+and apply your own working rules.
 
-**Status: alpha, 0.3.0a1.** This is a working toolkit and an experimental contract
+**Status: alpha, 0.4.0a1.** This is a working toolkit and an experimental contract
 for evidence navigation. It is not an established standard or a proven improvement
 in model accuracy. See [evaluation](docs/EVALUATION.md) and [limitations](docs/LIMITATIONS.md).
 
 [Italiano](README.it.md) · [Agent setup](docs/ONBOARDING.md) ·
-[Commands](docs/CLI.md) · [Architecture](docs/ARCHITECTURE.md) ·
-[0.2 review and benchmarks](docs/EVOLUTION.md) ·
+[Commands](docs/CLI.md) · [The view from above](docs/OVERVIEW.md) ·
+[Architecture](docs/ARCHITECTURE.md) ·
+[Reviews and benchmarks](docs/EVOLUTION.md) ·
 [Before publishing](docs/PUBLISHING.md)
 
 **If you are an AI agent and were given this link:** clone the repository,
@@ -45,6 +47,31 @@ appears **before** the source text and is also available in JSON.
 Open `workspaces/demo/_atlas/visuals/graph.html` in a browser for the offline graph.
 Open its `obsidian/` sibling as a vault for bidirectional Markdown links. Both
 are bounded snapshots; their counts disclose what is included and omitted.
+
+## Ask about the whole, not only about a topic
+
+A search returns the passages that contain the words. "How many", "which
+ones", "all those that" and "what is missing" have no such passage: the answer
+is a property of the whole collection.
+
+```sh
+python atlas.py overview --workspace workspaces/demo
+python atlas.py overview relations exception --workspace workspaces/demo
+python atlas.py consult "how many products have exceptions" --workspace workspaces/demo
+```
+
+`overview` is the map: folders, headings, the metadata, links and dates the
+documents state, candidate names and relation cues. Every count is a number of
+rows, every row can be read back in its source, and every answer starts by
+saying what it was counted on and what could not be read.
+
+What no document states in so many words (who the people in a diary are, what
+recurs, what changed over the years) needs a reader. `study LENS` hands the
+agent the unread passages in order, refuses any fact whose quote is not in the
+passage, and remembers what was read. `insight` keeps a conclusion together
+with the facts for it, the facts against it, and the answer of the person it
+concerns. [The view from above](docs/OVERVIEW.md) describes the three layers
+and what each one can and cannot guarantee.
 
 ## Let your agent guide you
 
@@ -101,6 +128,12 @@ all visual layout, tables or images. See [format support](docs/FORMATS.md).
 
 - `consult "question"`: one call that searches, reads the matching sections and
   returns them with related evidence and the owner's guidance for that branch.
+- `overview`: counts over the whole collection (stated metadata, links,
+  orphans, dates, names, relation cues), each with its rows and with the part
+  of the collection it was counted on.
+- `study` and `insight`: facts read under a lens, each quoting its passage and
+  checked by equality; conclusions that cite those facts, the contrary
+  evidence and how much had been read.
 - Guidance per folder or document, written by you, stored in the workspace and
   returned with every search and read under that path.
 - Original document paths, H1–H6 context, source hashes and continuation cursors.
@@ -125,9 +158,14 @@ flowchart LR
     S[Original documents] --> I[Local extraction and index]
     I --> N[Navigation and source reading]
     I --> G[Candidate dependency graph]
+    I --> C[Census: what the documents state]
     M[Attributed shared observations] --> G
     G --> N
+    C --> O[Overview: counts with their rows and coverage]
     N --> A[Your tool-capable agent]
+    O --> A
+    A -- facts quoted from passages --> F[Readings and insights]
+    F --> O
     R[Your workspace rules] --> A
 ```
 
@@ -141,6 +179,13 @@ This is **not zero-ingest or chunkless**: Synapse KB extracts normalized text,
 stores SQLite FTS5 data and splits long sections into bounded reading passages.
 It does not require vector embeddings or a full-corpus LLM rewrite. Dependency
 scores are lexical rankings, not verified logic or confidence probabilities.
+
+Field, link and date counts are exact counts of what is written. Names and
+relation cues are pattern matches and are labelled as such. Facts under a lens
+are the reading of whoever recorded them: the engine checks that the quoted
+words are in the passage, not that the fact follows from them, and not that
+nothing was missed. A reading of personal or professional documents is not
+advice from a professional.
 
 Automatic memory is an observation mechanism, not autonomous policy learning.
 Manual links survive updates. A note is re-attached automatically only where

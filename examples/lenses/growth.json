@@ -1,0 +1,39 @@
+{
+  "purpose": "What holds the writer back, what moves them forward, what they did and what they want, with the words that say it.",
+  "kinds": {
+    "obstacle": {
+      "description": "A recurring friction or block: what weighs, slows or hurts.",
+      "attributes": {"area": {"values": ["work", "relationships", "family", "identity", "practice", "study", "body"], "multiple": true}}
+    },
+    "lever": {
+      "description": "What unblocks, steadies or gives energy: a practice, a tool, a strategy, a person.",
+      "attributes": {"area": {"values": ["work", "relationships", "family", "identity", "practice", "study", "body"], "multiple": true}}
+    },
+    "skill": {
+      "description": "A competence or a professional result.",
+      "attributes": {"evidence": ["shown", "claimed", "studying", "planned"]}
+    },
+    "goal": {
+      "description": "A value, an aim or a wish the writer states.",
+      "attributes": {"area": {"values": ["work", "relationships", "family", "identity", "practice", "study", "body"], "multiple": true}}
+    },
+    "own_words": {
+      "description": "Words of the writer that the text reports as a direct quotation.",
+      "attributes": {}
+    },
+    "mismatch": {
+      "description": "Two passages that disagree, or a figure that does not add up: ages, dates, durations, counts, sources.",
+      "attributes": {"about": {"values": ["date", "age", "duration", "count", "content", "source"], "multiple": true}}
+    }
+  },
+  "questions": [
+    "Which obstacles recur, in which areas and in which years?",
+    "What steadied the writer, and what wears it down now?",
+    "Which skills are shown and which only claimed?",
+    "Where do the pages disagree or state something without a source?"
+  ],
+  "instructions": "Record only what the passage says, with its exact words. Reuse the subjects already recorded. A mismatch quotes both passages that disagree. Keep the writer's own words apart from what someone else wrote about them.",
+  "boundaries": "This lens makes no diagnosis and does not interpret clinical conditions: suffering is recorded in the words of the text, nothing more. A conclusion drawn from these facts is a reading to show to the person, not advice from a professional.",
+  "order": "time",
+  "min_support": 5
+}

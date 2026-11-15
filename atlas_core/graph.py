@@ -17,11 +17,14 @@ from .index import connect, reference, meta, set_meta
 from .view import read_bytes, check_source
 from .memory import ensure_schema, sync_memory
 from .relations import CUES, MARKDOWN_LINK, REFERENCE_CUE, analyze, sentence_spans
+from .census import FRONT_MATTER_FILES, QUOTES, WIKILINK, Resolver
 from . import events
 
 DOMAIN_GENERIC = STOP | GENERIC | set("document documents file files section sections page pages example examples note notes testo documento documenti sezione capitolo pagina pagine righe esempio informazione informazioni generale procedura procedure prerequisite prerequisites exception exceptions condition conditions conditional rule rules workflow workflows standard scope general prerequisito prerequisiti eccezione eccezioni condizione condizioni vincolo vincoli regola regole ambito".split())
 PATTERNS = [(kind, weight, pattern) for kind, _, weight, pattern in CUES]  # 0.1 name, kept for importers
 REFERENCE_SCORE = 60.0
+# A link listed in front matter says "related"; one written in a sentence says why.
+FRONT_MATTER_SCORE = 30.0
 VOLATILE_PATH_RE = re.compile(r'(?:volatile|updates?|appunt|aggiornament|avvis)', re.I)
 VOLATILE_SENT_RE = re.compile(r'^\s*(?:note|warning|attention|update|nota bene|attenzione|avviso|aggiornamento)\b', re.I)
 
@@ -104,19 +107,29 @@ def _title_key(title):
     return tuple(re.findall(r"[^\W_]+", norm_text(title)))
 
 
-def explicit_references(passages, texts):
+def explicit_references(passages, texts, resolver=None, body_start=None):
     """Edges for references a document states itself: a link, a file name, a cited heading.
 
     A heading is resolved only when its title is unique in the corpus and is
-    more than a generic word. Yields (src_idx, dst_idx, kind, anchor, cue, score, evidence).
+    more than a generic word. A wikilink is resolved by `resolver` with the
+    rule the census uses. `body_start` gives, for a source that opens with
+    front matter, the byte where its text begins: a link to a document leads
+    to its text, and a link listed in front matter ranks below one written in
+    a sentence. Yields (src_idx, dst_idx, kind, anchor, cue, score, evidence).
     """
+    body_start = body_start or {}
     first_of_section, first_of_source, by_path, by_name = {}, {}, {}, defaultdict(set)
     for idx, p in enumerate(passages):
-        first_of_source.setdefault(p['sid'], idx)
+        text_from = body_start.get(p['sid'], 0)
+        current = first_of_source.get(p['sid'])
+        # The first passage of a source; when it holds only front matter, the first one that reaches past it.
+        if current is None or (current[1] and p['end'] > text_from):
+            first_of_source[p['sid']] = (idx, p['end'] <= text_from)
         by_path[p['path']] = p['sid']
         by_name[posixpath.basename(p['path']).casefold()].add(p['sid'])
         if p['crumbs']:
             first_of_section.setdefault((p['sid'], tuple(p['crumbs'])), idx)
+    first_of_source = {sid: idx for sid, (idx, _) in first_of_source.items()}
     titles = defaultdict(set)
     for (sid, crumbs), idx in first_of_section.items():
         key = _title_key(crumbs[-1])
@@ -127,7 +140,7 @@ def explicit_references(passages, texts):
             titles[key].add(idx)
     unique_titles = {key: next(iter(v)) for key, v in titles.items() if len(v) == 1}
 
-    def emit(src_idx, dst_idx, anchor, text, span, how):
+    def emit(src_idx, dst_idx, anchor, text, span, how, score=REFERENCE_SCORE):
         src, dst = passages[src_idx], passages[dst_idx]
         if src_idx == dst_idx or src['section_key'] == dst['section_key']:
             return
@@ -135,7 +148,7 @@ def explicit_references(passages, texts):
         cue = clean(raw, 220)
         located = _locate(src['start'], text, span)
         info = {'span': located, 'relation': 'reference', 'resolved_by': how}
-        yield (src_idx, dst_idx, 'riferimento_esplicito', anchor, cue, REFERENCE_SCORE,
+        yield (src_idx, dst_idx, 'riferimento_esplicito', anchor, cue, score,
                _evidence(src['ref'], info, 'explicit_reference'))
         found = analyze(raw)
         if found:
@@ -150,6 +163,17 @@ def explicit_references(passages, texts):
             continue  # decided while the text was in memory; avoids a second read of the corpus
         text = texts(src_idx)
         spans = list(sentence_spans(text))
+        if resolver is not None and '[[' in text and posixpath.splitext(src['path'])[1].lower() in FRONT_MATTER_FILES:
+            for link in WIKILINK.finditer(text):
+                if not QUOTES.isdisjoint(link.group(1)):
+                    continue
+                state, sid = resolver.resolve('wikilink', link.group(1).strip(), src['path'])
+                if state != 'resolved' or sid == src['sid'] or sid not in first_of_source:
+                    continue
+                span = next(((a, b) for a, b in spans if a <= link.start() < b), (link.start(), link.end()))
+                listed = src['start'] + len(text[:link.start()].encode('utf-8')) < body_start.get(src['sid'], 0)
+                yield from emit(src_idx, first_of_source[sid], link.group(1).strip(), text, span,
+                                'front matter link' if listed else 'wikilink', FRONT_MATTER_SCORE if listed else REFERENCE_SCORE)
         for link in MARKDOWN_LINK.finditer(text):
             target = unquote(link.group(2))
             if re.match(r'[a-z][a-z0-9+.-]*:', target, re.I):
@@ -208,7 +232,7 @@ def build_dependencies(index_dir: Path, max_out_per_node: int = 5) -> dict:
             for cue in cues:
                 cue[4]['span'] = _locate(r['start'], text, cue[4]['chars'])
             passages.append({
-                'may_refer': bool(REFERENCE_CUE.search(text) or MARKDOWN_LINK.search(text)),
+                'may_refer': bool('[[' in text or REFERENCE_CUE.search(text) or MARKDOWN_LINK.search(text)),
                 'id': r['id'],
                 'ref': reference(db, r['id']),
                 'sid': r['sid'],
@@ -328,7 +352,9 @@ def build_dependencies(index_dir: Path, max_out_per_node: int = 5) -> dict:
                         candidate_edges[src_idx].append((score, dst_idx, kind, best_anchor, cue_sent, (dst_idx, cue_meta), 'heuristic'))
 
         reference_count = 0
-        for src_idx, dst_idx, kind, anchor, cue, score, evidence in explicit_references(passages, passage_text):
+        resolver = Resolver((sid, source['path']) for sid, source in sources.items())
+        body_start = {r['sid']: r['start'] for r in db.execute("SELECT sid,start FROM census WHERE facet='body'")}
+        for src_idx, dst_idx, kind, anchor, cue, score, evidence in explicit_references(passages, passage_text, resolver, body_start):
             candidate_edges[src_idx].append((score, dst_idx, kind, anchor, cue, evidence, 'reference'))
             reference_count += 1
 

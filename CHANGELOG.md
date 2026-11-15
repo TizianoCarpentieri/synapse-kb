@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.4.0a1 — prepared 2026-11-15, not yet published
+
+Questions about the whole collection ("how many", "which ones", "all those
+that", "when", "what is missing") get an answer that is a count of rows, each
+row readable in its source, together with what the count was made on. See
+[docs/OVERVIEW.md](docs/OVERVIEW.md).
+
+- Census, built with the index: every front-matter field, `[[wikilink]]`,
+  Markdown link, web address, written date, capitalised name and relation cue,
+  with the byte range and hash of the characters that state it.
+- `overview` (`panorama`): the map of the collection; `overview FACET [KEY
+  [VALUE]]` lists what is behind a count; `--orphans`, `--broken`, `--to`,
+  `--from` for links. Every answer starts with a completeness block: sources
+  read, not extracted, read with gaps, changed since the index.
+- `consult` opens with a VIEW FROM ABOVE block when the question is about the
+  whole and the census or a lens holds what it names; the passages below it
+  are then labelled as examples.
+- `study` (`studia`): reading under a lens. The engine serves unread passages
+  in order, refuses a recording in which a quote is not in its passage, and
+  keeps a ledger of what was read by path and text hash. Facts are attributed,
+  proposed, revocable; they leave the counts when their words leave the source.
+- `overview LENS [KIND]`, `--by ATTRIBUTE`, `--timeline`, `--all`: inventories
+  of recorded facts, with how much of the lens scope was read.
+- `insight` (`sintesi`): a conclusion that cites facts. Refused without enough
+  distinct passages and a statement of how the contrary was looked for. Shown
+  with its reader, date, coverage, contrary facts and the owner's answer;
+  marked NO LONGER CURRENT when evidence or coverage got worse.
+- Wikilinks are references for the graph: on a 55-source wiki, 551 reference
+  edges instead of 19.
+- `_atlas/panorama.md` (the map), `_atlas/letture.md` and `letture.json`
+  (readings and insights) are written as generated views.
+- MCP: `overview`, `study`, `define_lens`, `record_reading`, `insights`,
+  `add_insight`, `answer_insight`, `revoke_facts`.
+- Fixed: an MCP subscriber could miss a change made right after subscribing
+  (the watcher read its starting point after the change).
+- Sample lenses in `examples/lenses/`.
+
+- A quote counts as `exact` only while the recorded bytes of the indexed text
+  still hold its words; the same file hash alone is not trusted.
+- `_atlas/letture.md` and `letture.json` are regenerated at every `update`, so
+  coverage and the state of each quote follow the sources.
+
+The first `update` with 0.4 re-indexes every source, which builds the census.
+Notes follow their passages as before. Workspaces made earlier keep their old
+AGENTS.md, which does not mention `overview`, `study` or `insight`; copy it
+from a new workspace created with `init`.
+
 ## 0.3.0a1 — prepared 2026-11-10, not yet published
 
 - `consult "question"`: searches, reads the best matches as whole sections

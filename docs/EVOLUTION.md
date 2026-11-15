@@ -1,4 +1,7 @@
-# 0.2 review: diagnosis, target architecture, plan
+# Reviews: diagnosis, target architecture, plan
+
+The first part is the 0.2 review. The 0.4 review, on questions about the whole
+collection, is [at the end](#04-review-questions-about-the-whole).
 
 This records why 0.2 changed what it changed, what was measured, and what is
 deliberately left undone. Figures come from `scripts/benchmark.py` on a
@@ -198,3 +201,99 @@ Next, in order of value:
    declared per source in coverage, so the zero-dependency core stays intact.
 7. **MCP revision 2026-07-28** change notifications; HTTP transport only if a
    host needs it.
+
+# 0.4 review: questions about the whole
+
+Figures in this part were taken on Windows 11, Python 3.13.3, SQLite 3.49.1,
+on the same generated corpus. They are not comparable with the Linux figures
+above; each table compares two releases on one machine.
+
+## Diagnosis of 0.3
+
+| Finding | Evidence | 0.4 |
+|---|---|---|
+| Every answer started from a query. A question whose answer is a property of the whole collection got passages that contain its words. | Demo: `consult "how many products have exceptions"` reported that no passage contained all the terms and returned three partial candidates | Census, `overview`, VIEW FROM ABOVE in `consult` |
+| The map described the container: folders, documents, headings. What the documents state about themselves (metadata, links, dates) was searchable text, not something that could be counted. | A wiki whose pages carry `status:` in front matter: no command could say how many pages are in a state | Census facets |
+| Coverage existed per source (`status`) and was never attached to an answer. A reader of the answer could not know what it left out. | — | Completeness block with every count |
+| `[[wikilinks]]` were not references. | A 55-source wiki produced 19 reference edges | 551 on the same text |
+| Nothing above the sources could be counted. A note is free text bound to a passage; there was no place for what a reader extracted, and no record of what had been read. | — | Lenses, reading ledger, facts with verified quotes |
+| A conclusion had nowhere to live with its evidence, its author and its date. | — | Insights |
+| An MCP subscriber could miss a change made right after subscribing. | The watcher thread read its starting sequence number after the change was written; found when the test suite hung | Starting point taken before the subscription is confirmed |
+
+## Where the rule falls
+
+The rule of 0.2 (a layer that asserts is checkable by equality, a layer that
+proposes is labelled) was written for references and bindings. It extends to
+totals and to what a model reads, provided each layer is split along it:
+
+| Layer | Asserted, checkable by equality | Proposed, labelled |
+|---|---|---|
+| Census | Each row: the bytes that state it and their hash; a link resolves only to the one file its name identifies | Which capitalised terms are names; which sentences are relation cues |
+| Overview | A total is the number of listed rows; the completeness block is computed from the index and the files | — |
+| VIEW FROM ABOVE | The counts it shows | That the question is about the whole (a word list) |
+| Readings | The quote is in the passage; kinds and values are those of the lens; which passage text was declared read; where each quote is now | The statement, subject, attributes and time of a fact: its reader's |
+| Insights | The cited facts exist and still stand; how many distinct passages; the coverage then and now | The conclusion; that the contrary was looked for as stated |
+
+Three things follow. A model may extract and conclude, because what it
+produces is stored as its reading and counted only while its quotes stand. A
+total inherits the status of its rows: a count of fields is exact, a count of
+"men in this book" is exactly the number of facts readers recorded, and says
+so. And a total is never returned without the part of the collection it was
+made on, because a count is the one answer whose error cannot be seen by
+reading it.
+
+An interpretation produced by a model is still not allowed to assert. What
+changed is that it now has a place: beside the sources, attributed, with the
+words it rests on, and removable without touching anything else.
+
+## Measured cost
+
+`scripts/benchmark.py`, each size run for 0.3 and then for 0.4, one process
+per run, generated corpus (Markdown manuals and bulletins):
+
+| | 0.3, 13k passages | 0.4, 13k | 0.3, 65k passages | 0.4, 65k |
+|---|---|---|---|---|
+| index build | 26.50 s | 24.07 s | 131.29 s | 149.05 s |
+| graph build | 11.49 s | 11.90 s | 61.46 s | 63.40 s |
+| database | 49.8 MiB | 52.7 MiB | 249.1 MiB | 264.1 MiB |
+| search p50 / p95 | 3.55 / 5.86 ms | 3.54 / 6.02 ms | 5.47 / 12.02 ms | 5.57 / 12.22 ms |
+| read p50 | 1.65 ms | 1.67 ms | 1.69 ms | 1.75 ms |
+| related evidence p50 | 4.75 ms | 4.75 ms | 4.75 ms | 4.79 ms |
+| save a bound note | 10.5 ms | 9.4 ms | 9.4 ms | 9.9 ms |
+| expected target in first six | 100 % | 100 % | 100 % | 100 % |
+
+Index time varies between runs on this machine by more than the difference at
+13k passages: there 0.4 came out faster, and an earlier run of the same pair
+with other processes active gave 24.79 s and 34.55 s. So the census was also
+measured alone: the same 2,000 sources indexed in one process with and
+without it, alternated, three times each. Median 13.42 s without and 16.63 s
+with: about 1.6 ms per source, 24 % of a warm index build, about 13 % of index
+plus graph. It wrote 26,677 rows (22,677 name candidates, 3,000 relation cues,
+1,000 links) and 2.9 MiB. Peak memory is not measured on Windows by the
+script. Search, read and related evidence are unchanged: nothing in their
+path reads the census.
+
+Most of the census time is the name candidates: every word of prose is looked
+at once. It is paid per changed source, not per update of the collection.
+
+Not measured: `overview` and `study` latency at scale. Counting is SQL over
+an indexed table. Listing facts re-reads every quote of the lens from the
+derived text on each call, which is linear in the number of quotes: fine for
+the hundreds of facts observed here, to be measured before tens of thousands.
+
+## What a real collection showed
+
+[OVERVIEW.md](OVERVIEW.md) reports the figures of one private collection read
+end to end through the tool, and the six defects that reading exposed and that
+were fixed before release. One result is worth naming because it is not a
+count of content: the reading showed that pages of the collection cite
+documents that are not in it, so that conclusions drawn there rest on
+summaries and not on the texts summarised. A retriever cannot notice what is
+absent. Missing link targets and coverage are things an index counts.
+
+## Left undone
+
+Import of readings, batch claims for several readers, a `capture` command for
+dated texts, a second reader's verdict on whether a fact follows from its
+quote, measurements of extraction quality and of the insight test with owners'
+answers: see [ROADMAP.md](ROADMAP.md) and [EVALUATION.md](EVALUATION.md).

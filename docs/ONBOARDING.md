@@ -11,7 +11,8 @@ The user gives an agent the repository link. The agent then:
 5. Collects the answer rules, or the choice of defaults.
 6. Collects guidance for the root and for each folder that needs its own
    procedure, saves it and reads it back.
-7. Answers one real question with `consult`, citing what it read.
+7. Answers one real question with `consult`, citing what it read, and shows
+   the map of the collection (`overview`, also in `_atlas/panorama.md`).
 8. Tells the user how to open the workspace for everyday use.
 
 `python atlas.py doctor --workspace PATH` reports which of these are done and
@@ -45,6 +46,26 @@ returns, general first. A file called GUIDE.md inside the documents is an
 ordinary document: only the workspace owner's folder can hold guidance.
 Whether a model follows a guide is up to the model; the tool makes sure it is
 shown, labelled and attributed.
+
+## Lenses
+
+A lens is the owner's definition of what a reader should extract from every
+passage of a scope: kinds of fact, their attributes, what to leave alone. It
+is not needed to consult documents and is not part of the setup. Propose one
+when the user asks something no document states in so many words ("who are
+the people in these notes", "what keeps coming back", "which rules have no
+exception"). Before defining it, agree with the user:
+
+- which folders it covers and which documents it must never serve
+  (`scope`, `exclude`): everything served is read by the agent's model;
+- what it must not interpret (`boundaries`): health, legal positions, other
+  people's intentions;
+- how many distinct passages a conclusion needs (`min_support`).
+
+Samples are in [examples/lenses](../examples/lenses). A reading of a large
+collection takes many batches; the tool remembers where it stopped, so it can
+be resumed in any session by any agent. [OVERVIEW.md](OVERVIEW.md) describes
+the loop.
 
 ## User rules that are worth collecting
 

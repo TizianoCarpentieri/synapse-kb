@@ -81,3 +81,35 @@ def mixed(root):
     make_epub(root / 'api.epub')
     (root / 'legacy.doc').write_bytes(b'\xd0\xcf\x11\xe0fake legacy document')
     return root
+
+
+def life(root):
+    """A small invented diary and wiki: front matter, wikilinks, dates and recurring people."""
+    put(root / 'journal' / '2024-01-15.md',
+        '---\nmood: tired\ntags:\n  - work\n  - family\n---\n\n# Monday\n\n'
+        'Today I argued with Marco about the budget. Sara called in the evening.\n'
+        'I promised myself to start running again. See [[projects]] for the plan.\n')
+    put(root / 'journal' / '2024-02-03.md',
+        '---\nmood: calm\ntags: [work, health]\n---\n\n# Saturday\n\n'
+        'A quiet day. On 3 February 2024 I finally ran five kilometres.\n'
+        'Marco apologised. I still avoid talking to Marco about money unless he asks first.\n')
+    put(root / 'journal' / '2025-03-10.md',
+        '---\nmood: tired\n---\n\n# Monday again\n\n'
+        'Since March 2025 the new role takes every evening. I have not run since 2024.\n'
+        'Nobody mentions Sara any more.\n')
+    put(root / 'wiki' / 'index.md',
+        '---\ntype: index\nstatus: verified\nupdated: 2025-03-11\n---\n\n# Index\n\n'
+        '- [[marco]] and [[sara|Sara B.]]\n- [Projects](projects.md)\n- [[ghost]]\n')
+    put(root / 'wiki' / 'people' / 'marco.md',
+        '---\ntype: person\nstatus: draft\nupdated: 2024-02-10\n---\n\n# Marco\n\n'
+        'Colleague. First mentioned in [[2024-01-15]]. See also [[sara#Role]].\n')
+    put(root / 'wiki' / 'people' / 'sara.md',
+        '---\ntype: person\nstatus: stable\nupdated: 2024-01-20\n---\n\n# Sara\n\nFriend.\n\n## Role\n\nListens.\n')
+    put(root / 'wiki' / 'projects.md',
+        '---\ntype: project\nstatus: draft\n---\n\n# Projects\n\n'
+        'Running plan: three sessions a week. Details in [the profile of Marco](people/marco.md).\n'
+        'External: https://example.org/plan\n')
+    put(root / 'wiki' / 'orphan.md', '---\ntype: note\nstatus: draft\n---\n\n# Forgotten\n\nNothing links here.\n')
+    put(root / 'notes.txt', 'The gym pass is valid for twelve months. Refunds are not possible except in case of injury.\n')
+    (root / 'legacy.doc').write_bytes(b'\xd0\xcf\x11\xe0fake legacy document')
+    return root

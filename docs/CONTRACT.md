@@ -1,4 +1,4 @@
-# Evidence navigation contract — draft 0.1
+# Evidence navigation contract — draft 0.2
 
 This is a project draft for discussion, not an adopted industry standard.
 The CLI implementation is the current reference; future compatibility requires
@@ -28,6 +28,21 @@ explicit versioning and conformance fixtures.
 9. Guidance for the agent comes only from the workspace owner's configuration,
    never from indexed sources. It is returned labelled, with its scope and hash,
    separately from source text.
+10. A total over a collection is the number of rows that can be listed, each
+    with its provenance. It is returned with what it was counted on: sources
+    read, not extracted, read with gaps, changed since indexing. A total
+    produced by patterns is labelled as such. A total without its coverage is
+    not a conforming answer.
+11. A statement a reader (a model or a person) extracted from a source quotes
+    words of that source. The quote is checked by equality when it is recorded
+    and again whenever it is shown. The statement itself is attributed, starts
+    as proposed and is never presented as source evidence. Which passage text
+    was read under which definition is recorded; changed text is unread.
+12. A conclusion cites extracted statements and carries: the contrary
+    statements its author found, how they were looked for, the author, the
+    date and the coverage at that date. It is marked when its evidence or its
+    coverage no longer holds. The answer of a person it concerns is recorded
+    as theirs, with their name, and never produced by an agent.
 
 ## Current JSON interfaces
 
@@ -53,14 +68,62 @@ passage) and `other_candidates`. `guidance` is `items` (scope, sha256, text,
 truncated) and `omitted`; search and explore carry the same block, read
 carries it per record with each guide given once.
 
+`consult --json` also returns `overview`: `null`, or `hints` (each with
+`facet`, `key`, `value`, the counts, a `label` and the `command` that lists
+its rows), the `completeness` block and a `note`.
+
+`overview --json` without arguments returns the map: `collection`,
+`completeness`, `folders`, `field_keys`, `fields`, `links`, `time`, `names`,
+`relations`, `notes`, `readings`. With a facet it returns `facet`, `scope`,
+`method` (what kind of count this is), `completeness`, then either `groups`
+(values with `documents` and `rows`) or `rows`, with `total` and
+`continua_offset`. A row is `ref`, `path`, `line`, `bytes`, `sha256`,
+`verified` and `text`, plus what its facet adds (`value`, `precision`, `via`
+for dates; `kind`, `target`, `state`, `resolved` for links; `relation`, `cue`
+for relations; `occurrences`, `inside_sentences` for names). `verified` is
+false when the text read back no longer matches the stored hash.
+
+`completeness` is `scope`, `edition`, `built`, `sources`, `read`, `passages`,
+`not_extracted`, `with_gaps`, `changed_since_index`, `freshness_checked`,
+`complete` and `statement`. `complete` is true only when every source in
+scope was read whole and none changed since. `statement` is the sentence to
+pass on with any count.
+
+For a lens, `overview LENS … --json` returns `lens`, `kind`, `subject`,
+`scope`, `lens_scope` (the lens `scope` and `exclude`), `method`,
+`completeness` (on the sources the lens covers), `reading` (`passages`,
+`read`, `unread`, `excluded`, `read_under_earlier_definition`, `complete`,
+`statement`), `evidence` (`facts`, `verified`, `evidence_lost`), then `groups`
+or `rows`; with `--by`, also `conflicts` and `unstated`. A fact row is `id`,
+`uid`, `kind`, `subject`, `recorded_subject`, `statement`, `attributes`,
+`time` (`value`, and `from`: `reader` or `document date`), `status`, `author`,
+`created_at`, `verified` and `anchors`; an anchor is `state` (exact,
+relocated, moved, lost), `ref`, `path`, `line`, `bytes` and `quote`.
+
+`study LENS --json` returns the lens (`purpose`, `kinds`, `instructions`,
+`boundaries`, `questions`), `reading`, `known_subjects`, `passages` (`ref`,
+`path`, `context`, `date`, `text`), `batch` (`passages`, `remaining_after`)
+and `record` (the command and file format). `study LENS --record` returns
+`facts_added`, `facts_already_present`, `fact_ids`, `passages_marked_read`,
+`reading` and `next`. `insight --json` returns per insight `id`, `uid`,
+`lens`, `title`, `statement`, `status`, `author`, `created_at`, `supports`
+and `contradicts` (fact rows), `counter_search`, `reading_then`,
+`reading_now`, `health` (`supports`, `supports_verified`,
+`distinct_passages`, `distinct_sources`, `first`, `last`, `unread_now`,
+`current`) and `reactions` (`verdict`, `text`, `author`, `created_at`).
+
 `notes --json` lists per binding a `state` (exact, relocated, drifted, stale),
 `similarity`, `flags` and `reason`. `events --json` returns journal rows with
 `seq`, `ts`, `actor`, `kind`, `payload`, `prev`, `hash`.
 
 `graph.json` uses `synapse-kb-graph-1` (edges gain `relation`). `memory.json`
 uses `synapse-kb-memory-2`: notes gain `uid`, bindings gain `quote` and `crumbs`;
-`synapse-kb-memory-1` files can still be imported. The MCP server returns these
-same objects as `structuredContent`.
+`synapse-kb-memory-1` files can still be imported. `letture.json` uses
+`synapse-kb-readings-1`: `lenses`, `reads` (lens, path, text checksum,
+definition signature, author, time), `facts` (with `anchors`: path, source
+hash, byte range, passage checksum, quote, heading path), `aliases` and
+`insights` (supports and contradicts by fact `uid`, the coverage at the time,
+reactions). The MCP server returns these same objects as `structuredContent`.
 The [graph schema](../schemas/graph.schema.json) describes the current export.
 Internal SQLite layouts and node IDs are not a cross-tool standard. Legacy Atlas
 node IDs are not portable into a newly created database.
@@ -69,5 +132,6 @@ node IDs are not portable into a newly created database.
 
 A versioned read/search schema; independent implementations; corpus-independent
 identifiers and migration rules; conformance testing across tools; semantics for
-authenticated authorship and review; an agreed extension mechanism. The MCP
+authenticated authorship and review; an agreed extension mechanism; an import
+format for readings; a shared vocabulary for lens definitions. The MCP
 adapter is stdio only and has been exercised with one independent client.

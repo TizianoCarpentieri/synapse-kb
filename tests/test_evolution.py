@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import unittest.mock
 
 from atlas_core import events, memory, reconcile
 from atlas_core.cli import main, update
@@ -491,6 +493,30 @@ class McpTests(Workspace):
         self.assertTrue(self.call('accept_rebind', id=1, reviewer='Dana')['isError'])  # nothing drifted
         self.call('revoke_note', id=1, author='agent-7')
         self.assertEqual([e['actor'] for e in events.read(self.index, 2)['events']], ['agent-7', 'agent-7'])
+
+
+class McpSubscriptionTests(Workspace):
+    def test_a_change_made_right_after_subscribing_is_announced(self):
+        from atlas_core.mcp_server import Server
+        rule = self.ref('policy/vega.md', 'Vega return window')
+        out, go = io.BytesIO(), threading.Event()
+        server = Server(self.index, stdin=io.BytesIO(), stdout=out)
+        self.addCleanup(server.stop.set)
+        watch = Server.poll
+
+        def late(this, *args, **kwargs):
+            # A loaded machine: the watcher thread gets to run only after the change was committed.
+            go.wait(10)
+            return watch(this, *args, **kwargs)
+        with unittest.mock.patch.object(Server, 'poll', late):
+            self.assertEqual(server.call('resources/subscribe', {'uri': 'synapse://notes'}), {})
+            memory.add_note(self.index, 'Written right after the subscription was confirmed.', 'Race', [rule])
+            go.set()
+            for _ in range(100):
+                if b'notifications/resources/updated' in out.getvalue():
+                    break
+                time.sleep(0.05)
+        self.assertIn(b'"uri":"synapse://notes"', out.getvalue())
 
 
 class VisualTests(Workspace):

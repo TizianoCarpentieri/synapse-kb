@@ -14,6 +14,9 @@ workspace, use its `python atlas.py` launcher. For advanced existing Atlas layou
 | build | prepara | Index a source directory, optionally with --output |
 | update | aggiorna | Reuse workspace configuration and rebuild graph |
 | consult | consulta | Search, read the matching sections, related evidence and guidance in one call |
+| overview | panorama | The map of the collection; counts with their rows and what they were counted on |
+| study | studia | Reading under a lens: next unread passages, recording quoted facts, coverage |
+| insight | sintesi | Conclusions that cite facts, with contrary evidence and the owner's answer |
 | guide | guida | Show or set the owner's guidance for a folder or document |
 | explore | esplora | Structural navigation, H1–H6 and branch references |
 | search | cerca | Full-text candidate search |
@@ -67,6 +70,85 @@ authentication. `--expires YYYY-MM-DD` expires at the end of that date in UTC.
 Automatic links can be absent or wrong; inspect linked passages before relying
 on them. There is no automatic promotion from proposed to confirmed.
 
+## The whole collection: overview
+
+```sh
+python atlas.py overview --workspace workspaces/main
+python atlas.py overview fields --workspace workspaces/main
+python atlas.py overview fields status --workspace workspaces/main
+python atlas.py overview fields status=draft --workspace workspaces/main
+python atlas.py overview links --orphans --workspace workspaces/main
+python atlas.py overview links --broken --workspace workspaces/main
+python atlas.py overview links --to "Folder/page.md" --workspace workspaces/main
+python atlas.py overview dates 2025-03 --workspace workspaces/main
+python atlas.py overview names "Name" --workspace workspaces/main
+python atlas.py overview relations exception --scope "Folder" --workspace workspaces/main
+```
+
+Facets: `fields` (`campi`), `links` (`collegamenti`), `dates` (`date`),
+`names` (`nomi`), `relations` (`relazioni`), `sources` (`fonti`), or the name
+of a lens. `FACET` alone lists its keys with counts; `FACET KEY` lists the
+values of one key; `FACET KEY VALUE` or `FACET KEY=VALUE` lists the rows, each
+with path, line, reference, byte range and hash. `--limit` and `--offset` page
+through rows; the answer gives the total and the next offset. `--scope` counts
+on a folder, a document or a section. `--metadata` lists the dates stated in
+front matter instead of those written in the text; `--all` also lists names
+that appear only at the start of a sentence.
+
+Every answer starts with what it was counted on. A count without that sentence
+is not an answer: pass it on. Fields, links and dates are exact counts of what
+is written; names and relation cues are pattern matches.
+
+## Reading under a lens: study, insight
+
+```sh
+python atlas.py study --workspace workspaces/main
+python atlas.py study people --define examples/lenses/people.json --author "Owner name" --workspace workspaces/main
+python atlas.py study people --show --workspace workspaces/main
+python atlas.py study people --workspace workspaces/main --max-chars 12000
+python atlas.py study people --record batch.json --author "reader name" --workspace workspaces/main
+python atlas.py study people --alias "Bob=Robert" --kind person --workspace workspaces/main
+python atlas.py study people --revoke 12 13 --author "reader name" --workspace workspaces/main
+python atlas.py study people --confirm 4 --author "Owner name" --workspace workspaces/main
+python atlas.py overview people person --by role --workspace workspaces/main
+python atlas.py overview people person --timeline --workspace workspaces/main
+python atlas.py overview people person "Robert" --workspace workspaces/main
+python atlas.py overview people person --all --workspace workspaces/main
+python atlas.py insight --add insight.json --author "reader name" --workspace workspaces/main
+python atlas.py insight --workspace workspaces/main
+python atlas.py insight 1 --react "their words" --verdict partly --author "Owner name" --workspace workspaces/main
+python atlas.py insight --revoke 1 --author "reader name" --workspace workspaces/main
+```
+
+A recording is a JSON file (`-` reads standard input):
+
+```json
+{"read": ["n12-ab12cd34", "n13-ef56ab78"],
+ "facts": [{"kind": "person", "subject": "Robert",
+            "statement": "Robert is the writer's brother.",
+            "attributes": {"role": "family"}, "time": "2024-03",
+            "quotes": [{"ref": "n12-ab12cd34", "quote": "my brother Robert"}]}]}
+```
+
+`read` lists every passage that was read, also those that held nothing: that
+is what makes a later count complete. Each quote must be in the passage it
+cites, the same characters, whitespace aside; otherwise nothing of the file is
+saved and the message names the fact. `time` is a day, a month, a year or a
+period `A..B`; without it the fact takes the date of its document. An insight:
+
+```json
+{"lens": "people", "title": "Robert stops being named",
+ "statement": "Robert is named in every entry of 2023 and in none after March 2024.",
+ "supports": [3, 8, 15], "contradicts": [22],
+ "counter_search": "Read every fact about Robert after March 2024; listed the one that names him."}
+```
+
+Facts and insights are stored as proposed, under the name given with
+`--author`. `--confirm` and `--react` are a person's acts: they are refused
+without a name. An agent must not confirm facts or answer an insight on behalf
+of a person. `_atlas/letture.md` and `_atlas/letture.json` are generated views
+of everything recorded.
+
 ## Pagination and budgets
 
 `read --max-chars` budgets the source-reading output. Related evidence has a
@@ -109,9 +191,10 @@ another writer; `build`/`update` stop at once if a writer is active. `events
   "args": ["/absolute/path/to/atlas.py", "serve", "--workspace", "/absolute/path/to/workspaces/main"]}}}
 ```
 
-Tools: consult, guide, search, read, explore, dependencies, status, notes, review_bindings,
-events, annotate, link, revoke_note, accept_rebind, update. Results carry the
-same JSON as `--json`. Resources `synapse://status`, `synapse://notes` and
+Tools: consult, overview, study, define_lens, record_reading, revoke_facts,
+insights, add_insight, answer_insight, guide, search, read, explore,
+dependencies, status, notes, review_bindings, events, annotate, link,
+revoke_note, accept_rebind, update. Results carry the same JSON as `--json`. Resources `synapse://status`, `synapse://notes` and
 `synapse://events` can be subscribed to. Host configuration formats differ;
 only the Python SDK client has been exercised.
 

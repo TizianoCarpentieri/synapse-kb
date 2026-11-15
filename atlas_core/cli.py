@@ -12,7 +12,7 @@ from .common import AtlasError, DEFAULT_PROFILE, PROFILES, VERSION
 from .index import build
 from .view import explore, export, find, localize, read, report
 from .consult import consult
-from . import guides
+from . import guides, overview, readings
 from .workspace import doctor, init_workspace, load_workspace, operation_lock
 from . import memory
 
@@ -35,7 +35,8 @@ def parser():
                'cerca': ['search'], 'leggi': ['read'], 'stato': ['status'],
                'esporta': ['export'], 'annota': ['annotate'], 'collega': ['link'],
                'dipendenze': ['dependencies'], 'appunti': ['notes'], 'grafo': ['graph'],
-               'eventi': ['events'], 'servi': ['serve'], 'consulta': ['consult'], 'guida': ['guide']}
+               'eventi': ['events'], 'servi': ['serve'], 'consulta': ['consult'], 'guida': ['guide'],
+               'panorama': ['overview'], 'studia': ['study'], 'sintesi': ['insight']}
     for name, names in aliases.items():
         c = sub.add_parser(name, aliases=names)
         c.set_defaults(command=name)
@@ -115,6 +116,50 @@ def parser():
             c.add_argument('--verify', '--verifica', action='store_true', help='Recompute the hash chain.')
         elif name == 'grafo':
             c.add_argument('--rebuild', action='store_true')
+        elif name == 'panorama':
+            c.add_argument('voci', nargs='*', metavar='FACET [KEY [VALUE]]',
+                           help='Nothing: the map of the whole collection. A facet (fields/campi, links/collegamenti, '
+                                'dates/date, names/nomi, relations/relazioni, sources/fonti) or a reading lens: its counts. '
+                                'Then KEY or KEY=VALUE: the rows behind one count.')
+            c.add_argument('--ambito', '--scope', default='root', help='Folder, document or section to count on.')
+            c.add_argument('--limit', type=int, default=50)
+            c.add_argument('--offset', type=int, default=0)
+            c.add_argument('--max-chars', type=int, default=6000)
+            c.add_argument('--orfani', '--orphans', action='store_true', help='links: documents no other document links to.')
+            c.add_argument('--rotti', '--broken', action='store_true', help='links: links that name no file, or more than one.')
+            c.add_argument('--verso', '--to', metavar='PATH', help='links: who links to this document.')
+            c.add_argument('--da', '--from', metavar='PATH', help='links: what this document links to.')
+            c.add_argument('--metadati', '--metadata', action='store_true', help='dates: those stated in front matter instead of the text.')
+            c.add_argument('--tutti', '--all', action='store_true', help='names: include words capitalised only at the start of a sentence.')
+            c.add_argument('--per', '--by', metavar='ATTRIBUTE', help='A reading lens: count subjects by one attribute.')
+            c.add_argument('--tempo', '--timeline', action='store_true', help='A reading lens: first and last time of each subject.')
+        elif name == 'studia':
+            c.add_argument('lente', nargs='?', metavar='LENS',
+                           help='Nothing: the lenses and how much each has read. A lens: the next passages to read under it.')
+            c.add_argument('--define', type=Path, metavar='FILE', help='Create or replace the lens from a JSON definition.')
+            c.add_argument('--define-json', metavar='JSON', help=argparse.SUPPRESS)
+            c.add_argument('--show', action='store_true', help='The definition of the lens and its coverage.')
+            c.add_argument('--record', type=Path, metavar='FILE',
+                           help='Save a reading: {"read": [REFERENCES], "facts": [...]}. A quote that is not in its passage saves nothing.')
+            c.add_argument('--record-json', metavar='JSON', help=argparse.SUPPRESS)
+            c.add_argument('--revoke', type=int, nargs='+', metavar='FACT', help='Withdraw facts.')
+            c.add_argument('--confirm', type=int, nargs='+', metavar='FACT', help='A named person confirms facts (--author).')
+            c.add_argument('--alias', metavar='"OTHER NAME=SUBJECT"', help='Count facts about OTHER NAME with SUBJECT (needs --kind).')
+            c.add_argument('--kind', metavar='KIND')
+            c.add_argument('--ambito', '--scope', default='root')
+            c.add_argument('--max-chars', type=int, default=12000, help='Size of a reading batch.')
+            c.add_argument('--author', default='agent')
+        elif name == 'sintesi':
+            c.add_argument('id', nargs='?', type=int, help='Nothing: every insight. A number: that one.')
+            c.add_argument('--add', type=Path, metavar='FILE',
+                           help='{"lens", "title", "statement", "supports": [FACTS], "contradicts": [FACTS], "counter_search"}')
+            c.add_argument('--add-json', metavar='JSON', help=argparse.SUPPRESS)
+            c.add_argument('--react', metavar='TEXT', help='The answer of the person the insight concerns, in their words.')
+            c.add_argument('--verdict', choices=('agree', 'partly', 'disagree'))
+            c.add_argument('--revoke', type=int, metavar='ID')
+            c.add_argument('--lens', metavar='LENS')
+            c.add_argument('--max-chars', type=int, default=20000)
+            c.add_argument('--author', default='agent')
         elif name == 'guida':
             c.add_argument('ambito', nargs='?', default='root', help='Folder or document path in the collection; root by default.')
             c.add_argument('--set', dest='set_text', metavar='TEXT', help='Replace the guide of this scope.')
@@ -131,6 +176,7 @@ def update(source, index, profile=DEFAULT_PROFILE, **kwargs):
     result = build(source, output=index, profile=profile, **kwargs)
     result['dependencies'] = build_dependencies(index)
     memory.backup(index)
+    readings.backup(index)  # coverage and the state of every quote follow the sources
     result['visuals'] = export_graph(index)
     notes = [n for n in memory.notes(index) if n['active']]
     result['notes_to_review'] = sum(bool(n['stale_bindings']) for n in notes)
@@ -193,8 +239,14 @@ def run(args):
     return dispatch(args, index)
 
 
+def _given(a, *names):
+    return any(getattr(a, name) not in (None, False) for name in names)
+
+
 def mutates(a):
     return (a.command in ('annota', 'collega', 'grafo', 'esporta') or
+            (a.command == 'studia' and _given(a, 'define', 'define_json', 'record', 'record_json', 'revoke', 'confirm', 'alias')) or
+            (a.command == 'sintesi' and _given(a, 'add', 'add_json', 'react', 'revoke')) or
             (a.command == 'guida' and (a.set_text is not None or a.set_file is not None or a.remove)) or
             (a.command == 'appunti' and (a.revoke is not None or a.rebind is not None or a.import_file is not None)))
 
@@ -213,6 +265,21 @@ def query(a, index):
     if hasattr(a, 'related_limit') and not 0 <= a.related_limit <= 50:
         raise AtlasError('--related-limit must be between 0 and 50.')
     guided = lambda paths: guides.chain(index, paths) if not a.no_guide else None
+    if a.command == 'panorama':
+        if len(a.voci) > 3:
+            raise AtlasError('overview takes at most FACET KEY VALUE.')
+        scope = localize(index, [a.ambito])[0]
+        if not a.voci:
+            return overview.summary(index, scope, a.max_chars, a.json)
+        data = overview.inventory(index, *a.voci, scope=scope, limit=a.limit, offset=a.offset, orphans=a.orfani,
+                                  broken=a.rotti, to=localize(index, [a.verso])[0] if a.verso else None,
+                                  source=localize(index, [a.da])[0] if a.da else None, metadata=a.metadati,
+                                  every=a.tutti, by=a.per, timeline=a.tempo)
+        return data if a.json else overview.render(data, a.max_chars)
+    if a.command == 'studia':
+        return study_command(a, index)
+    if a.command == 'sintesi':
+        return insight_command(a, index)
     if a.command == 'consulta':
         return consult(index, a.richiesta, localize(index, [a.ambito])[0], a.limit, a.max_chars,
                        a.related_limit, not a.no_graph, not a.no_guide, a.json)
@@ -326,6 +393,59 @@ def query(a, index):
             memory.backup(index)
         return export_graph(index)
     raise AtlasError('Unknown command.')
+
+
+def _payload(file, inline):
+    """A JSON argument given as a file (`-` for standard input) or, by the MCP server, as text."""
+    if inline is not None:
+        return inline
+    return sys.stdin.read() if str(file) == '-' else Path(file).read_text(encoding='utf-8-sig')
+
+
+def study_command(a, index):
+    if sum((_given(a, 'define', 'define_json'), _given(a, 'record', 'record_json'), _given(a, 'revoke'),
+            _given(a, 'confirm'), _given(a, 'alias'), a.show)) > 1:
+        raise AtlasError('Use one of --define, --record, --revoke, --confirm, --alias or --show.')
+    if a.lente is None:
+        if mutates(a) or a.show:
+            raise AtlasError('Name the lens: study LENS …')
+        found = readings.lenses(index)
+        return found if a.json else readings.render_lenses(found)
+    if _given(a, 'define', 'define_json'):
+        return readings.define(index, a.lente, _payload(a.define, a.define_json), a.author if a.author != 'agent' else 'owner')
+    if _given(a, 'record', 'record_json'):
+        return readings.record(index, a.lente, _payload(a.record, a.record_json), a.author)
+    if a.revoke:
+        return readings.revoke_facts(index, a.revoke, a.author)
+    if a.confirm:
+        if a.author == 'agent':
+            raise AtlasError('Confirming is a person\'s decision: give their name with --author.')
+        return readings.confirm_facts(index, a.confirm, a.author)
+    if a.alias:
+        if '=' not in a.alias or not a.kind:
+            raise AtlasError('Use --alias "OTHER NAME=SUBJECT" --kind KIND.')
+        other, subject = a.alias.split('=', 1)
+        return readings.alias(index, a.lente, a.kind, other, subject, a.author)
+    if a.show:
+        data = readings.show(index, a.lente)
+        return data if a.json else json.dumps(data, ensure_ascii=False, indent=2)
+    return readings.study(index, a.lente, a.max_chars, localize(index, [a.ambito])[0], a.json)
+
+
+def insight_command(a, index):
+    if sum((_given(a, 'add', 'add_json'), a.react is not None, a.revoke is not None)) > 1:
+        raise AtlasError('Use one of --add, --react or --revoke.')
+    if _given(a, 'add', 'add_json'):
+        return readings.add_insight(index, _payload(a.add, a.add_json), a.author)
+    if a.react is not None:
+        if a.id is None or not a.verdict or a.author == 'agent':
+            raise AtlasError('An answer names the insight, a verdict and the person who gives it: '
+                             'insight ID --react "their words" --verdict agree|partly|disagree --author NAME.')
+        return readings.react(index, a.id, a.verdict, a.react, a.author)
+    if a.revoke is not None:
+        return readings.revoke_insight(index, a.revoke, a.author)
+    found = readings.insights(index, a.id, a.lens)
+    return found if a.json else readings.render_insights(found, a.max_chars)
 
 
 def main(argv=None):

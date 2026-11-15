@@ -1,49 +1,55 @@
-# Verification record — 2026-11-10, release 0.3.0a1
+# Verification record — 2026-11-15, release 0.4.0a1
 
 This records local checks of the prepared alpha. It does not imply publication,
 remote CI success, model accuracy or independent validation.
 
 ## Environment
 
-Linux x86-64 container, 4 vCPU, Python 3.13.18, SQLite 3.53.1 with FTS5,
-pypdf 6.17.0 (the environment's installed version, not the pinned 6.21.1).
-The 0.1.0a1 record was taken on Windows with Python 3.12.10; that platform was
-not re-run for 0.2.
+Windows 11 Home (10.0.26200), 20 logical processors, Python 3.13.3, SQLite
+3.49.1 with FTS5, pypdf 6.21.1 (the pinned version), build 1.3.0. The suite
+was also run with Python 3.11.9 (SQLite 3.45.1) and Python 3.12.10 on the same
+machine. The 0.3.0a1 record was taken in a Linux container; Linux and macOS
+were not re-run for 0.4.
 
 ## Observed results
 
 | Check | Result |
 |---|---|
-| Full unittest suite | 119 tests passed, about 8 s, also with ResourceWarning as error |
-| HTML graph in headless Chromium | 55 sources, 3,850 passages: side list, node selection, canvas click, search, relationship filter, keyboard; no page errors, no external requests. Main-thread time to a settled view 0.24 s (SVG version 4.1 s); with all 950 passages 0.55 s (6.35 s) |
-| Guidance and consult | Root and folder guides returned by consult, search, read and explore; exception from another file returned with the rule; launcher run from another directory |
-| Portable archive | Built; offline bundle test passed |
-| Synthetic retrieval | 2/2 expected cross-file targets within first six candidates |
+| Full unittest suite | 219 tests passed, about 36 s, also with ResourceWarning as error; passed on Python 3.11.9, 3.12.10 and 3.13.3 |
+| Tests added in 0.4 | 98: census extractors and inventories, completeness, question hints, wikilink references (`tests/test_overview.py`); lenses, study batches, recording, coverage, evidence states, inventories, insights, commands, MCP (`tests/test_readings.py`); one MCP subscription test |
+| Rules checked by removal | Six rules removed one at a time (quotes in a wikilink target; wikilinks only in note files; the name threshold; `moved` against `relocated`; a missing derived text; the comparison of recorded bytes with the quote): each removal made at least one test fail |
+| Synthetic demo | 2/2 expected cross-file targets within the first six candidates; a counting question gets a count with its coverage; a recording with words that are not in the passage saves nothing |
 | Synthetic memory lifecycle | Automatic note visible; revocation effective |
-| Demo corpus | 5 fictional sources, 15 passages, 6 candidate dependencies |
-| Engine network boundary | Socket-connect-blocked update/note/export fixture passed |
-| Re-anchoring study | 11 mutation kinds x 40 notes; table in EVOLUTION.md |
-| Scale benchmark | 13,000 and 65,000 generated passages, 0.1 and 0.2; table in EVOLUTION.md |
-| Concurrency | Reads during a held writer lock; six parallel note writers; journal chain intact |
-| MCP, raw JSON-RPC | Handshake, version fallback, tools, errors, subscription notification |
-| MCP, official Python SDK client 2.3.0 | Handshake (negotiated 2025-06-18), tool list and calls, error result, resource list and read |
-| GitHub Actions, commit 6696500 | Succeeded: Ubuntu, Windows and macOS with Python 3.11, 3.12 and 3.13, pinned pypdf 6.21.1, including the package build |
+| Portable archive | Built; offline bundle test passed |
+| Wheel and source distribution | Built; the source distribution contains the sample lenses |
+| Engine network boundary | Socket-connect-blocked fixtures passed: update, note and export as before; update, overview, consult, study, recording, inventory, insight and answer for 0.4 |
+| Scale benchmark | 1,300, 13,000 and 65,000 generated passages, 0.3 and 0.4 one after the other; table in EVOLUTION.md |
+| Census cost alone | 2,000 generated sources indexed with and without the census, alternated, three times each; EVOLUTION.md |
+| A real collection | One private collection, 55 sources, 3,616 passages: census and overview; 317 passages read through `study` in 8 batches, 189 facts, 3 insights. After the last code change a full re-index left 317 of 317 passages read and 189 of 189 facts verified, and the journal chain intact. Figures in OVERVIEW.md |
+| MCP, raw JSON-RPC | Handshake; the new tools listed; counts through `overview`; a reading recorded, one with a wrong quote refused, an insight added and answered, a lens defined through the server; subscription notification for a change made right after subscribing |
+| Concurrency | Reads during a held writer lock; six parallel note writers; two processes recording readings under one lens at the same time, both committed; journal chain intact |
 | Public-file audit | Passed on the reviewed source set; heuristic, not a secret/rights guarantee |
 
 ## Not run / not established
 
-- Wheel and source distribution builds in the local container (`python -m build` was not installed there; CI ran them).
-- The generated vault opened in Obsidian itself, including whether its graph
-  honours the written colour groups; only the files were inspected.
-- MCP in Claude Desktop, IDE hosts or other SDKs; the subscription
-  notification through the SDK client; protocol revision 2026-07-28.
-- Any local model: none could be downloaded, so no model latency or memory
-  figure exists.
-- A fresh end-to-end conversation in a real agent host: neither the new
-  installation steps nor whether agents now stay with `consult` instead of
-  opening files has been observed with a real model.
-- The HTML graph in a desktop browser with GPU rendering, where the SVG
-  version was reported not to load.
+- GitHub Actions for this branch: it has not been pushed. Linux and macOS are
+  therefore unverified for 0.4.
+- The new MCP tools with the official SDK client or any MCP host; only raw
+  JSON-RPC was exercised. Protocol revision 2026-07-28.
+- A reading made by an agent in a real host from the generated AGENTS.md
+  alone. The reading on the real collection was made by the model that wrote
+  the feature, driving the command line; it shows that the loop runs end to
+  end, not that another agent follows it unaided.
+- The owner's judgement of the three insights recorded on that collection:
+  the insight test of EVALUATION.md stops at its second step.
+- Extraction quality under a lens (recall, precision, agreement between two
+  readings), and answer quality with and without the overview.
+- `overview` and `study` latency above a few hundred facts; lenses read by
+  several agents at once.
+- Peak memory on Windows (the benchmark script reads it only where
+  `resource` exists).
+- The HTML graph and the Obsidian vault were not re-checked: nothing in them
+  changed except the edges that wikilinks now add.
 - Held-out answer-quality A/B experiments or independent edge annotation.
 - Corpora above 65,000 passages; real (non-generated) documents at scale.
 - Exhaustive adversarial-parser or interruption testing.

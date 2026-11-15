@@ -17,6 +17,7 @@ from pathlib import Path
 from .common import (AtlasError, SCHEMA, VERSION, PROFILES, DEFAULT_PROFILE,
                      clean, digest, json_text, keywords, safe_child, search_body, sha_file)
 from .extract import extract
+from . import census
 
 IGNORED = {'.git', '.hg', '.svn', '.venv', 'venv', 'node_modules', '__pycache__', '.cache',
            '.tox', '.mypy_cache', '.pytest_cache', '.deps', '.devdeps', '_atlas', '.atlas'}
@@ -43,6 +44,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(title,body,tokenize='unicod
 CREATE TABLE IF NOT EXISTS events(
  seq INTEGER PRIMARY KEY AUTOINCREMENT,ts TEXT NOT NULL,actor TEXT NOT NULL,kind TEXT NOT NULL,
  payload TEXT NOT NULL,prev TEXT NOT NULL,hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS census(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,sid INTEGER NOT NULL,node INTEGER NOT NULL,facet TEXT NOT NULL,
+ key TEXT NOT NULL DEFAULT '',value TEXT NOT NULL DEFAULT '',via TEXT NOT NULL DEFAULT '',
+ state TEXT NOT NULL DEFAULT '',num INTEGER NOT NULL DEFAULT 1,mid INTEGER NOT NULL DEFAULT 0,target INTEGER,
+ start INTEGER NOT NULL,end INTEGER NOT NULL,digest TEXT NOT NULL DEFAULT '',extra TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS census_facet ON census(facet,key,value);
+CREATE INDEX IF NOT EXISTS census_source ON census(sid,facet);
+CREATE INDEX IF NOT EXISTS census_target ON census(target) WHERE target IS NOT NULL;
 '''
 
 
@@ -271,6 +280,7 @@ def index_source(db, sid, path, cache_path, relative_cache, config, warnings, so
     old_nodes = [r[0] for r in db.execute('SELECT id FROM nodes WHERE sid=? AND kind="passage"', (sid,))]
     db.executemany('DELETE FROM search WHERE rowid=?', ((i,) for i in old_nodes))
     db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
+    db.execute('DELETE FROM census WHERE sid=?', (sid,))
     folder = directory(db, Path(source['path']).parent.as_posix())
     root = add_node(db, sid=sid, parent=folder, kind='document', title=Path(source['path']).name,
                     label=Path(source['path']).name, start=0, end=size, end_line=final_line)
@@ -325,6 +335,7 @@ def index_source(db, sid, path, cache_path, relative_cache, config, warnings, so
     if progress and passage_count >= 20000:
         progress(f'{source["path"]}: costruzione dei raggruppamenti')
     group_children(db, root, config['fanout'], sid, cache_path, boilerplate, progress)
+    census.index_source(db, sid, source['path'], cache_path)
     status = 'ok' if size else 'vuoto'
     db.execute('UPDATE sources SET root_node=?,cache=?,words=?,status=?,warnings=? WHERE id=?',
                (root, relative_cache, total_words, status, json_text(warnings), sid))
@@ -388,6 +399,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
         if not meta(db, 'identity'):
             set_meta(db, 'identity', uuid.uuid4().hex)
         directory(db, '.')
+        indexed = set()
         # Bindings written before quotes existed are completed while the revision
         # they point at is still indexed; afterwards nothing could recover the text.
         from .memory import capture_quotes
@@ -424,6 +436,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                     raise AtlasError(f'File oltre il limite di {max_mib} MiB; usare --max-mib per ampliarlo.')
                 index_source(db, sid, path, cache_path, cache, config, warnings, sha, progress)
                 db.execute('RELEASE source_build')
+                indexed.add(sid)
             except Exception as exc:
                 if isinstance(exc, sqlite3.Error) or (isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT}):
                     raise
@@ -432,6 +445,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                 # Old extracted content must not remain searchable after a failed refresh.
                 db.execute('DELETE FROM search WHERE rowid IN (SELECT id FROM nodes WHERE sid=? AND kind="passage")', (sid,))
                 db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
+                db.execute('DELETE FROM census WHERE sid=?', (sid,))
                 folder = directory(db, Path(relative).parent.as_posix())
                 node = add_node(db, sid=sid, parent=folder, kind='unavailable', title=Path(relative).name,
                                 label=Path(relative).name + ' [non estratto]')
@@ -444,9 +458,17 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                 sid = source['id']
                 db.execute('DELETE FROM search WHERE rowid IN (SELECT id FROM nodes WHERE sid=? AND kind="passage")', (sid,))
                 db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
+                db.execute('DELETE FROM census WHERE sid=?', (sid,))
                 db.execute('DELETE FROM sources WHERE id=?', (sid,))
                 counters['rimossi'] += 1
         rebuild_directories(db, config['fanout'])
+        if meta(db, 'census') != census.VERSION:
+            # An index from an earlier release, or new extraction rules: unchanged sources
+            # keep their text and passages, only what they state is recorded again.
+            census.refresh(db, output, indexed)
+            set_meta(db, 'census', census.VERSION)
+        # A link names a file: whether it resolves depends on every source, so it is settled last.
+        census.resolve_links(db)
         set_meta(db, 'schema', SCHEMA)
         set_meta(db, 'version', VERSION)
         try:

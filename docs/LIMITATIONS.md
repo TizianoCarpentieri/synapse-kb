@@ -32,6 +32,32 @@
 - Relation typing is a pattern grammar over single sentences. It does not
   resolve pronouns, nested conditions or scope across sentences. A cited
   heading is resolved only when its title is unique in the corpus.
+- `overview` counts what is written, not what is meant. A field count is the
+  number of documents that state the field; a name is a capitalised term, not
+  a recognised person; a relation cue is a sentence matching a pattern. Front
+  matter is read without a YAML parser (scalars and flat lists). Date and cue
+  patterns are English and Italian and work line by line.
+- The completeness block covers the indexed collection. Files added after the
+  last `update` are not seen; above 5,000 sources the check for files changed
+  since the index is skipped and the answer says so.
+- `consult` recognises a question about the whole from a list of English and
+  Italian words. A question phrased otherwise gets no VIEW FROM ABOVE block:
+  call `overview` directly.
+- Facts under a lens are a reader's interpretation. The engine checks that the
+  quoted words are in the cited passage and that kinds and values are those
+  the lens declares. It does not check that the fact follows from the words,
+  that nothing was missed, or that a passage declared read was read with
+  attention. Two readers can record different facts from the same passage.
+- An insight is checked for citations, distinct passages and a stated search
+  for the contrary. Nothing verifies that the search was made as stated or
+  that the conclusion follows. It is a dated reading; it is not a diagnosis,
+  an assessment of a person or professional advice, whatever the lens.
+- Reading a collection with an agent sends the passages it reads to that
+  agent's model provider. A lens can exclude paths; excluding is the owner's
+  decision and must be made before the first batch is served.
+- Readings are exported to `_atlas/letture.json` but cannot yet be imported
+  into another workspace. Two agents asking `study` at the same moment receive
+  the same batch.
 - The event journal detects accidental edits, not an attacker with write access.
 - Inflection matching is suffix stripping for English and Italian, not a
   linguistic stemmer; it can match unrelated words sharing a prefix.

@@ -511,8 +511,18 @@ def export(index: Path, limit=200):
             (notes / name).write_text(text, encoding='utf-8')
         if len(data['fonti']) > limit:
             catalog += f'\nAnteprima limitata a {limit} fonti; tutte le {len(data["fonti"])} fonti sono nel catalogo e nella navigazione CLI.\n'
-        top += '\n[Catalogo visuale opzionale](catalogo.md) · [Copertura](copertura.md). I riferimenti nNUMERO si aprono con Atlas.\n'
+        top += ('\n[Panorama: cosa contiene la raccolta](panorama.md) · [Catalogo visuale opzionale](catalogo.md) · '
+                '[Copertura](copertura.md). I riferimenti nNUMERO si aprono con Atlas.\n')
         (index / 'index.md').write_text(top, encoding='utf-8')
+        # The map of content, for a person: what the collection holds and states, and what was not read.
+        from . import overview
+        try:
+            panorama = overview.summary(index, budget=30000)
+        except AtlasError as exc:
+            panorama = '# Overview\n\n' + str(exc) + '\n'
+        (index / 'panorama.md').write_text(
+            'Generated at the last update; `overview` gives the current one. Readings are in [letture.md](letture.md).\n\n'
+            + panorama, encoding='utf-8')
         (index / 'catalogo.md').write_text(catalog, encoding='utf-8')
         coverage = '# Copertura della preparazione\n\n'
         coverage += 'Nessuna inferenza LLM. Le fonti non estratte restano elencate.\n\n'

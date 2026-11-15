@@ -1,0 +1,24 @@
+{
+  "purpose": "Who appears in the writer's pages, in which role, and how the writer speaks of them over time.",
+  "kinds": {
+    "person": {
+      "description": "A person the passage names or clearly refers to. One fact per person per passage.",
+      "attributes": {
+        "role": ["family", "partner", "friend", "colleague", "author", "other"],
+        "tone": {"values": ["warm", "neutral", "tense", "absent"], "multiple": true}
+      }
+    },
+    "event": {
+      "description": "Something that happened with a person and that the passage dates or places.",
+      "attributes": {"area": {"values": ["work", "family", "love", "friends", "health", "study"], "multiple": true}}
+    }
+  },
+  "questions": [
+    "Who is named most, and who stops being named?",
+    "For whom does the tone change over the years?"
+  ],
+  "instructions": "Use the name the writer uses and reuse the subjects already recorded. State a time only when the passage gives one. Quote the sentence that names the person.",
+  "boundaries": "Record what the writer says about a person, not what the person is like. Do not infer diagnoses, intentions or facts the passage does not state.",
+  "order": "time",
+  "min_support": 3
+}

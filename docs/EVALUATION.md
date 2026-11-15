@@ -14,9 +14,22 @@ python -m unittest discover -v
 python scripts/evaluate_demo.py
 ```
 
+For the view from above the suite checks, on a synthetic diary and wiki: each
+census extractor; that counts equal the rows listed; that every listed row is
+read back and matches its stored hash; link resolution, orphans and broken
+links; that an unextracted, incomplete or changed source appears in the
+completeness block; that a recording with a quote absent from its passage
+saves nothing; that edited and new passages become unread; the four evidence
+states of a quote; conflicts, aliases, periods; the conditions under which an
+insight is refused and when it is marked no longer current. The demo script
+checks that a counting question gets a count with its coverage and that a
+reading refuses words that are not in the passage.
+
 These checks establish mechanical behavior on fixtures. They do **not** establish
 that an agent answers better, that all graph edges are correct, or that the
 heuristics generalize. The demo was designed alongside the implementation.
+They also do not establish that a model extracts the right facts under a
+lens, or that an insight is true.
 
 ## A meaningful next experiment
 
@@ -42,6 +55,50 @@ Before an accuracy claim, independently label a sample of suggested edges for
 precision and a sample of known dependencies for recall. A larger edge count
 is not necessarily an improvement. Confirmed notes must not leak gold answers
 into a supposedly unseen comparison.
+
+## Whole-collection questions
+
+Add to the corpus above questions whose answer is a count or a list: how many
+documents are in a given state, which rules have no exception recorded, which
+pages nobody links to, what was written in a given year. Gold answers are sets
+of documents or passages, labelled by someone who did not see the tool's
+output. Score the set (precision and recall), not the prose; score separately
+whether the answer said what it was counted on. Compare the same four
+conditions. A condition that answers with a confident wrong total is worse
+than one that says it cannot count.
+
+## Readings
+
+Extraction quality is the reader's and must be measured per model and lens:
+
+1. Take a sample of passages and have a person record the facts under the
+   lens without seeing the model's facts. Report recall (facts the model
+   missed), precision (facts a reviewer rejects after reading the quote) and
+   agreement on attribute values.
+2. Run the same lens twice with fresh sessions and report how many facts
+   coincide. A lens whose two readings disagree widely is too vague to count on.
+3. Report the share of recordings refused for a quote that was not in the
+   passage. It measures how often the model paraphrased where it had to copy.
+
+## The insight test
+
+The claim to test is narrow: can a reading of someone's own documents tell
+them something they recognise as true and had not seen written anywhere?
+
+1. The owner chooses the collection and the limits of the lens, and excludes
+   what must not be read.
+2. A reader completes the reading (`complete: true`) and records at most three
+   insights, each on at least five distinct passages, each with the facts
+   against it and how they were looked for.
+3. The owner reads each insight with its quotes and answers in their own
+   words: `agree`, `partly` or `disagree`, and whether it was already known.
+4. Report all three, including the rejected ones, with the number of
+   supporting and contrary facts. An insight the owner already knew, or one
+   that is true of anyone, counts as a failure of the test, not as a success.
+
+One run of steps 1–2 on a private collection is described in
+[OVERVIEW.md](OVERVIEW.md). Step 3 was not part of it, so it shows that the
+mechanism runs end to end and nothing about whether the insights are good.
 
 ## Fresh-agent acceptance test
 
