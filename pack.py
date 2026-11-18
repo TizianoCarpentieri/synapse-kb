@@ -36,7 +36,7 @@ def package():
             item.external_attr = 0o644 << 16
             z.writestr(item, data, compresslevel=9)
     checksum = hashlib.sha256(target.read_bytes()).hexdigest()
-    (dist / 'SHA256SUMS').write_text(checksum + '  atlas.pyz\n', encoding='ascii')
+    (dist / 'SHA256SUMS').write_text(checksum + '  atlas.pyz\n', encoding='ascii', newline='\n')
     print(json.dumps({'artifact': 'dist/atlas.pyz', 'sha256': checksum, 'bytes': target.stat().st_size}))
     return target
 

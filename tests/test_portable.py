@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 import subprocess
@@ -41,6 +42,17 @@ class PortableTests(unittest.TestCase):
             stale = run('leggi', hit['ref'])
             self.assertEqual(stale.returncode, 2)
             self.assertIn('cambiata', stale.stderr)
+
+    def test_checksum_file_verifies_with_sha256sum(self):
+        sums = BASE / 'dist' / 'SHA256SUMS'
+        self.assertTrue(sums.is_file(), 'Eseguire prima python pack.py')
+        data = sums.read_bytes()
+        # `sha256sum -c` on Linux and macOS reads a CR as part of the file name.
+        self.assertNotIn(b'\r', data)
+        self.assertTrue(data.endswith(b'\n'))
+        for line in data.decode('ascii').splitlines():
+            digest, name = line.split('  ', 1)
+            self.assertEqual(digest, hashlib.sha256((BASE / 'dist' / name).read_bytes()).hexdigest(), name)
 
 
 if __name__ == '__main__':

@@ -35,6 +35,9 @@ row readable in its source, together with what the count was made on. See
   `add_insight`, `answer_insight`, `revoke_facts`.
 - Fixed: an MCP subscriber could miss a change made right after subscribing
   (the watcher read its starting point after the change).
+- Fixed: `dist/SHA256SUMS` built on Windows had CRLF line endings, so
+  `sha256sum -c` failed on Linux and macOS. `pack.py` and
+  `scripts/package_public.py` now write LF.
 - Sample lenses in `examples/lenses/`.
 
 - A quote counts as `exact` only while the recorded bytes of the indexed text

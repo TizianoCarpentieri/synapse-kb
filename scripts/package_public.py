@@ -27,7 +27,7 @@ def package():
             item.external_attr = 0o644 << 16
             z.writestr(item, target.read_bytes().replace(b'\r\n', b'\n'), compresslevel=9)
     artifacts = [p for p in sorted(dist.iterdir()) if p.suffix in ('.pyz', '.whl', '.zip', '.gz')]
-    (dist / 'SHA256SUMS').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + '\n' for p in artifacts), encoding='ascii')
+    (dist / 'SHA256SUMS').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + '\n' for p in artifacts), encoding='ascii', newline='\n')
     print(json.dumps({'source_archive': str(archive), 'public_files': len(names), 'artifacts': [p.name for p in artifacts]}, indent=2))
 
 
