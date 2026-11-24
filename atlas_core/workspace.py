@@ -175,16 +175,11 @@ statement about the person or thing it describes. When the user answers,
 record their words, never yours:
 `insight ID --react "their words" --verdict agree|partly|disagree --author THEIR_NAME`.
 
-## Why not just open the files
+## Reading original files
 
-You may be tempted to read the original documents with your own file tools.
-For Word, PDF, spreadsheets and slides that does not work: they are not text.
-For text files it works but shows you one file, and the reason this tool
-exists is that the exception to a rule is usually in another file. A file
-opened directly comes without related evidence, notes or guidance.
-
-If you do open an original file, or the user points you at one, give its path
-to the tool before you rely on it (absolute paths are accepted):
+Use the original files when that helps. For extracted text, source verification,
+related evidence or shared observations, you can also pass a path to the tool
+(absolute paths are accepted):
 
 ```
 python atlas.py read "path/to/file" --max-chars 20000

@@ -119,6 +119,11 @@ TOOLS = [
     _tool('status', 'Extraction coverage per source, note states and the last event sequence number.'),
     _tool('notes', 'Shared observations with full body, attribution and binding states. Observations are not source evidence.',
           {'id': {'type': 'integer'}}),
+    _tool('compare_precedent', 'Compare the recorded scope of an attributed case with the current case and check '
+          'whether its sources are current. A scope match is advisory. Ask the person when information is missing or differs.',
+          {'id': {'type': 'integer'}, 'case_id': {'type': 'string'},
+           'dimensions': {'type': 'object', 'additionalProperties': {'type': 'string'}}},
+          ['id', 'case_id', 'dimensions']),
     _tool('review_bindings', 'Notes whose passage changed: where the engine proposes to move them and what kind of '
           'wording changed. Show these to a person; do not accept them yourself.'),
     _tool('events', 'Append-only journal of index and memory changes after a sequence number.',
@@ -203,6 +208,9 @@ def _argv(name, a):
         return ['appunti'] + ([str(a['id'])] if a.get('id') is not None else [])
     if name == 'review_bindings':
         return ['appunti', '--review']
+    if name == 'compare_precedent':
+        case = {'case_id': a['case_id'], 'dimensions': a['dimensions']}
+        return ['precedente', str(a['id']), '--case-json=' + json.dumps(case, ensure_ascii=False)]
     if name == 'events':
         return ['eventi'] + flag('since', '--since') + flag('limit', '--limit') + (['--verify'] if a.get('verify') else [])
     if name == 'annotate':

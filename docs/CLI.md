@@ -17,6 +17,7 @@ workspace, use its `python atlas.py` launcher. For advanced existing Atlas layou
 | overview | panorama | The map of the collection; counts with their rows and what they were counted on |
 | study | studia | Reading under a lens: next unread passages, recording quoted facts, coverage |
 | insight | sintesi | Conclusions that cite facts, with contrary evidence and the owner's answer |
+| precedent | precedente | Record an attributed case or compare its scope with another case |
 | guide | guida | Show or set the owner's guidance for a folder or document |
 | explore | esplora | Structural navigation, H1–H6 and branch references |
 | search | cerca | Full-text candidate search |
@@ -149,6 +150,35 @@ without a name. An agent must not confirm facts or answer an insight on behalf
 of a person. `_atlas/letture.md` and `_atlas/letture.json` are generated views
 of everything recorded.
 
+## Case memory: precedent
+
+```sh
+python atlas.py precedent --record precedent.json --sources REFERENCE_1 REFERENCE_2 --author "Recorder name" --workspace workspaces/main
+python atlas.py precedent 1 --case case.json --workspace workspaces/main
+python atlas.py precedent 1 --case case.json --confirm-reuse "Reviewer name" --workspace workspaces/main
+python atlas.py notes --revoke 1 --author "Reviewer name" --workspace workspaces/main
+```
+
+Example `precedent.json`:
+
+```json
+{"speaker": "Ada", "words": "Check the two procedures together for this case.",
+ "case_id": "case-17", "session": "session-1", "statement": "Check both procedures.",
+ "dimensions": {"client_type": "public"}}
+```
+
+The `speaker` said the words and `--author` identifies the recorder. The
+default scope is `case`. An expressly granted wider scope can be `conditions`
+(with at least one dimension) or `always`. Both require `scope_words` with the
+person's words granting that scope. A `case.json` contains `case_id` and
+`dimensions`, for example `{"case_id":"case-17","dimensions":{"client_type":"public"}}`.
+The comparison reports equal, different or unknown values, and also checks live
+source freshness. A named confirmation logs one confirmed reuse and leaves the
+scope unchanged. Names are declarations in the local journal. For MCP clients,
+`compare_precedent` performs the same read-only check and takes `id`, `case_id`
+and `dimensions` directly. `annotate` can already record a proposed precedent
+using this payload with `kind: "precedente"` and explicit source references.
+
 ## Pagination and budgets
 
 `read --max-chars` budgets the source-reading output. Related evidence has a
@@ -193,7 +223,7 @@ another writer; `build`/`update` stop at once if a writer is active. `events
 
 Tools: consult, overview, study, define_lens, record_reading, revoke_facts,
 insights, add_insight, answer_insight, guide, search, read, explore,
-dependencies, status, notes, review_bindings, events, annotate, link,
+dependencies, status, notes, compare_precedent, review_bindings, events, annotate, link,
 revoke_note, accept_rebind, update. Results carry the same JSON as `--json`. Resources `synapse://status`, `synapse://notes` and
 `synapse://events` can be subscribed to. Host configuration formats differ;
 only the Python SDK client has been exercised.

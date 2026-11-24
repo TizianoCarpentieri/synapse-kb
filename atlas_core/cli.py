@@ -36,7 +36,7 @@ def parser():
                'esporta': ['export'], 'annota': ['annotate'], 'collega': ['link'],
                'dipendenze': ['dependencies'], 'appunti': ['notes'], 'grafo': ['graph'],
                'eventi': ['events'], 'servi': ['serve'], 'consulta': ['consult'], 'guida': ['guide'],
-               'panorama': ['overview'], 'studia': ['study'], 'sintesi': ['insight']}
+               'panorama': ['overview'], 'studia': ['study'], 'sintesi': ['insight'], 'precedente': ['precedent']}
     for name, names in aliases.items():
         c = sub.add_parser(name, aliases=names)
         c.set_defaults(command=name)
@@ -149,6 +149,15 @@ def parser():
             c.add_argument('--ambito', '--scope', default='root')
             c.add_argument('--max-chars', type=int, default=12000, help='Size of a reading batch.')
             c.add_argument('--author', default='agent')
+        elif name == 'precedente':
+            c.add_argument('id', type=int, nargs='?')
+            mode = c.add_mutually_exclusive_group(required=True)
+            mode.add_argument('--record', type=Path, help='Record the words of a person and the conditions of a case.')
+            mode.add_argument('--case', '--caso', type=Path, help='Compare a new case with this precedent.')
+            mode.add_argument('--case-json', metavar='JSON', help=argparse.SUPPRESS)
+            c.add_argument('--collega', '--sources', nargs='+', default=[])
+            c.add_argument('--author', default='agent')
+            c.add_argument('--confirm-reuse', '--conferma-riuso', metavar='NAME')
         elif name == 'sintesi':
             c.add_argument('id', nargs='?', type=int, help='Nothing: every insight. A number: that one.')
             c.add_argument('--add', type=Path, metavar='FILE',
@@ -245,6 +254,7 @@ def _given(a, *names):
 
 def mutates(a):
     return (a.command in ('annota', 'collega', 'grafo', 'esporta') or
+            (a.command == 'precedente' and _given(a, 'record', 'confirm_reuse')) or
             (a.command == 'studia' and _given(a, 'define', 'define_json', 'record', 'record_json', 'revoke', 'confirm', 'alias')) or
             (a.command == 'sintesi' and _given(a, 'add', 'add_json', 'react', 'revoke')) or
             (a.command == 'guida' and (a.set_text is not None or a.set_file is not None or a.remove)) or
@@ -276,6 +286,17 @@ def query(a, index):
                                   source=localize(index, [a.da])[0] if a.da else None, metadata=a.metadati,
                                   every=a.tutti, by=a.per, timeline=a.tempo)
         return data if a.json else overview.render(data, a.max_chars)
+    if a.command == 'precedente':
+        from . import precedents
+        if a.record:
+            if a.id is not None or a.confirm_reuse is not None:
+                raise AtlasError('Use --record with --sources, or ID with --case.')
+            data = precedents.validate(json.loads(_payload(a.record, None)))
+            return memory.add_note(index, json.dumps(data, ensure_ascii=False), data['case_id'], a.collega,
+                                   author=a.author, kind='precedente')
+        if a.id is None or a.collega:
+            raise AtlasError('Use precedent ID --case FILE.json.')
+        return precedents.compare(index, a.id, json.loads(_payload(a.case, a.case_json)), a.confirm_reuse)
     if a.command == 'studia':
         return study_command(a, index)
     if a.command == 'sintesi':

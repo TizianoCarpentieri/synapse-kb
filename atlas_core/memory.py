@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS binding_state (
 """
 KINDS = ('correzione_agente', 'eccezione_deroga', 'prerequisito_vincolo',
          'biforcazione_caso', 'ambito_applicazione', 'sostituzione_versione',
-         'appunto_condiviso')
+         'appunto_condiviso', 'precedente')
 ACTIVE = ('exact', 'relocated')
 # Labels are monotone when two workspaces merge: a revocation is never undone.
 STATUS_RANK = {'proposed': 0, 'confirmed': 1, 'revoked': 2}
@@ -211,6 +211,13 @@ def add_note(index: Path, body, title='Observation', sources=(), targets=(),
         datetime.strptime(expires, '%Y-%m-%d')
     if targets and not sources:
         raise AtlasError('--verso requires explicit --collega source references.')
+    if kind == 'precedente':
+        from .precedents import validate
+        validate(json.loads(body))
+        if not sources or targets:
+            raise AtlasError('Bind a precedent to its source passages using --collega.')
+        if status != 'proposed':
+            raise AtlasError('Record a precedent as proposed. Confirm individual reuse in a matching case.')
     if not (index / 'atlas.sqlite').is_file():
         raise AtlasError('Build the index before recording a note.')
     with connect(index, write=True) as db:
@@ -328,11 +335,17 @@ def related(index, selectors, limit=6):
                               f'WHERE nl.node_id IN ({slots}) ORDER BY sn.id DESC,nl.score DESC', tuple(sorted(ids))):
             if eligible(row) and row['id'] not in shown:
                 shown.add(row['id'])
+                cue = clean(row['body'], 220)
+                command = f'notes {row["id"]}'
+                if row['kind'] == 'precedente':
+                    case = json.loads(row['body'])
+                    cue = f"Case {case['case_id']} · {case['speaker']} · compare scope and current sources before reuse."
+                    command = f'precedent {row["id"]} --case CASE.json'
                 records.append(dict(type='note', note_id=row['id'], title=row['title'],
-                                    cue=clean(row['body'], 220), status=row['status'], author=row['author'],
+                                    cue=cue, status=row['status'], author=row['author'],
                                     created_at=row['created_at'], expires=row['expires'],
                                     binding=row['link_kind'], binding_detail=row['link_anchor'],
-                                    read_command=f'notes {row["id"]}'))
+                                    read_command=command))
         query = (f'SELECT src,dst,kind,anchor,cue,score,origin,relation,evidence,NULL note_id FROM dependencies WHERE src IN ({slots}) '
                  f'UNION ALL SELECT src,dst,kind,anchor,cue,score,"explicit" origin,"" relation,"{{}}" evidence,note_id FROM manual_edges WHERE src IN ({slots}) ORDER BY score DESC,dst')
         for row in db.execute(query, tuple(sorted(ids)) * 2):
@@ -441,6 +454,11 @@ def import_notes(index, path, author='import', keep_status=False):
                 raise AtlasError('Malformed note in the export; nothing was imported.')
             if len(item['body']) > 20000 or len(item['title']) > 200:
                 raise AtlasError('Note exceeds the size limits; nothing was imported.')
+            if item['kind'] == 'precedente':
+                from .precedents import validate
+                validate(json.loads(item['body']))
+                if not refs['sources'] or refs['targets'] or refs['auto']:
+                    raise AtlasError('Malformed precedent bindings.')
             for b in refs['sources'] + refs['targets']:
                 b.pop('ref', None)  # node numbers belong to the exporting index
                 b.pop('history', None)
