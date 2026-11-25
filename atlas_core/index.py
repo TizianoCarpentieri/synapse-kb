@@ -17,7 +17,7 @@ from pathlib import Path
 from .common import (AtlasError, SCHEMA, VERSION, PROFILES, DEFAULT_PROFILE,
                      clean, digest, json_text, keywords, safe_child, search_body, sha_file)
 from .extract import extract
-from . import census
+from . import census, hygiene, tables
 
 IGNORED = {'.git', '.hg', '.svn', '.venv', 'venv', 'node_modules', '__pycache__', '.cache',
            '.tox', '.mypy_cache', '.pytest_cache', '.deps', '.devdeps', '_atlas', '.atlas'}
@@ -362,7 +362,8 @@ def rebuild_directories(db, fanout):
 
 
 def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=None,
-          excludes=(), verify=False, max_mib=2048, progress=None, force=False):
+          excludes=(), verify=False, max_mib=2048, progress=None, force=False,
+          tabular=None, prefer_text_twins=False):
     root = root.resolve()
     if not root.is_dir():
         raise AtlasError('Cartella delle fonti assente: ' + str(root))
@@ -380,6 +381,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
         config['fanout'] = fanout
     if not 40 <= config['words'] <= 2000 or not 3 <= config['fanout'] <= 64:
         raise AtlasError('Configurazione fuori intervallo: parole 40–2000; ramificazione 3–64.')
+    tab_cfg = tables.tabular_config(tabular)
     patterns = DEFAULT_EXCLUDES + list(excludes)
     ignore_file = root / '.atlasignore'
     if ignore_file.is_file():
@@ -400,22 +402,145 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
             set_meta(db, 'identity', uuid.uuid4().hex)
         directory(db, '.')
         indexed = set()
+        prose_changed = changed_config
+        tabular_changed = False
         # Bindings written before quotes existed are completed while the revision
         # they point at is still indexed; afterwards nothing could recover the text.
         from .memory import capture_quotes
         capture_quotes(db, output)
+        inv_files = list(inventory(root, output, patterns))
+        tabular_paths = tables.select_tabular(inv_files, tab_cfg)
+        stem_twins = hygiene.find_stem_twins(inv_files)
+        twin_aliases = {}
+        skipped_twin_info = {}
         seen = set()
-        for path, relative in inventory(root, output, patterns):
+        for path, relative in inv_files:
             seen.add(relative)
             stat = path.stat()
             old = db.execute('SELECT * FROM sources WHERE path=?', (relative,)).fetchone()
-            if old and old['status'] == 'ok' and not changed_config and old['size'] == stat.st_size and old['mtime'] == stat.st_mtime_ns and not verify:
+
+            # 1. Streaming tabular routing (CSV/TSV/XLSX exceeding threshold or relational lookup)
+            if relative in tabular_paths:
+                if (old and old['status'] == 'tabular' and not force and tables.has_tables(output)
+                        and old['size'] == stat.st_size and old['mtime'] == stat.st_mtime_ns and not verify):
+                    counters['invariati'] += 1
+                    continue
+                if progress:
+                    progress(relative)
+                sha = sha_file(path)
+                if old and old['status'] == 'tabular' and not force and tables.has_tables(output) and old['sha'] == sha:
+                    db.execute('UPDATE sources SET size=?,mtime=? WHERE id=?', (stat.st_size, stat.st_mtime_ns, old['id']))
+                    counters['invariati'] += 1
+                    continue
+                was_prose = bool(old and old['status'] in ('ok', 'vuoto'))
+                if old:
+                    sid = old['id']
+                    counters['aggiornati'] += 1
+                else:
+                    sid = db.execute('INSERT INTO sources(path,status,warnings) VALUES(?,"nuovo","[]")', (relative,)).lastrowid
+                    counters['nuovi'] += 1
+                db.execute('UPDATE sources SET sha=?,size=?,mtime=?,kind=? WHERE id=?',
+                           (sha, stat.st_size, stat.st_mtime_ns, path.suffix.lower(), sid))
+                warnings = []
+                db.execute('SAVEPOINT source_build')
+                try:
+                    if stat.st_size > max_mib * 1024 * 1024:
+                        raise AtlasError(f'File oltre il limite di {max_mib} MiB; usare --max-mib per ampliarlo.')
+                    ingested = tables.ingest_source(output, path, relative, sha, warnings, tab_cfg)
+                    if sha_file(path) != sha:
+                        raise AtlasError('Fonte modificata durante la preparazione; ripetere.')
+                    old_nodes = [r[0] for r in db.execute('SELECT id FROM nodes WHERE sid=? AND kind="passage"', (sid,))]
+                    db.executemany('DELETE FROM search WHERE rowid=?', ((i,) for i in old_nodes))
+                    db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
+                    db.execute('DELETE FROM census WHERE sid=?', (sid,))
+                    folder = directory(db, Path(relative).parent.as_posix())
+                    total_rows = sum(t['rows'] for t in ingested)
+                    t_names = ', '.join(t['name'] for t in ingested)
+                    node = add_node(db, sid=sid, parent=folder, kind='document', origin='tabular',
+                                    title=Path(relative).name,
+                                    label=f'{Path(relative).name} [tabular: {total_rows} rows]',
+                                    start=0, end=0, line=1, end_line=max(1, total_rows),
+                                    loc=f'tables.sqlite ({t_names})')
+                    tab_warnings = list(dict.fromkeys(warnings + [w for t in ingested for w in t['warnings']]))
+                    db.execute('UPDATE sources SET root_node=?,cache=NULL,words=0,status="tabular",warnings=? WHERE id=?',
+                               (node, json_text(tab_warnings), sid))
+                    db.execute('RELEASE source_build')
+                    tabular_changed = True
+                    if was_prose:
+                        prose_changed = True
+                except Exception as exc:
+                    if isinstance(exc, sqlite3.Error) or (isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT}):
+                        raise
+                    db.execute('ROLLBACK TO source_build')
+                    db.execute('RELEASE source_build')
+                    tables.remove_source_tables(output, relative)
+                    db.execute('DELETE FROM search WHERE rowid IN (SELECT id FROM nodes WHERE sid=? AND kind="passage")', (sid,))
+                    db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
+                    db.execute('DELETE FROM census WHERE sid=?', (sid,))
+                    folder = directory(db, Path(relative).parent.as_posix())
+                    node = add_node(db, sid=sid, parent=folder, kind='unavailable', title=Path(relative).name,
+                                    label=Path(relative).name + ' [non estratto]')
+                    warnings.append(f'{type(exc).__name__}: {clean(str(exc), 300)}')
+                    db.execute('UPDATE sources SET status="non_estratto",warnings=?,root_node=?,cache=NULL,words=0 WHERE id=?',
+                               (json_text(warnings), node, sid))
+                    counters['errori'] += 1
+                    prose_changed = True
+                continue
+
+            # 2. Cross-format PDF twin skip when opt-in `prefer_text_twins = true`
+            extra_warnings = []
+            if prefer_text_twins and relative in stem_twins:
+                txt_path, txt_rel = stem_twins[relative]
+                if (old and old['status'] == 'skipped_twin' and not force and not verify
+                        and old['size'] == stat.st_size and old['mtime'] == stat.st_mtime_ns
+                        and stat.st_mtime_ns <= txt_path.stat().st_mtime_ns):
+                    twin_aliases[relative] = txt_rel
+                    counters['invariati'] += 1
+                    continue
+                twin_check = hygiene.check_pdf_twin_before_extract(path, txt_path)
+                if twin_check.get('is_twin'):
+                    if progress:
+                        progress(relative + ' [skipped_twin]')
+                    sha = sha_file(path)
+                    was_prose = bool(old and old['status'] in ('ok', 'vuoto'))
+                    if old:
+                        sid = old['id']
+                        counters['aggiornati'] += 1
+                    else:
+                        sid = db.execute('INSERT INTO sources(path,status,warnings) VALUES(?,"nuovo","[]")', (relative,)).lastrowid
+                        counters['nuovi'] += 1
+                    db.execute('UPDATE sources SET sha=?,size=?,mtime=?,kind=? WHERE id=?',
+                               (sha, stat.st_size, stat.st_mtime_ns, path.suffix.lower(), sid))
+                    db.execute('DELETE FROM search WHERE rowid IN (SELECT id FROM nodes WHERE sid=? AND kind="passage")', (sid,))
+                    db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
+                    db.execute('DELETE FROM census WHERE sid=?', (sid,))
+                    folder = directory(db, Path(relative).parent.as_posix())
+                    node = add_node(db, sid=sid, parent=folder, kind='document', origin='skipped_twin',
+                                    title=Path(relative).name, label=Path(relative).name + ' [skipped twin]',
+                                    loc=f'twin of {txt_rel}')
+                    twin_warn = [f'Cross-format twin of {txt_rel} (overlap {twin_check["overlap"]}, '
+                                 f'word delta {twin_check["word_delta"]:.1%}); skipped because prefer_text_twins=true.']
+                    db.execute('UPDATE sources SET root_node=?,cache=NULL,words=0,status="skipped_twin",warnings=? WHERE id=?',
+                               (node, json_text(twin_warn), sid))
+                    twin_aliases[relative] = txt_rel
+                    skipped_twin_info[relative] = twin_check
+                    if was_prose:
+                        prose_changed = True
+                    continue
+                if twin_check.get('pdf_newer'):
+                    extra_warnings.append(f'Cross-format twin candidate of {txt_rel} is newer than the text twin; extracted normally.')
+
+            # 3. Standard prose extraction
+            if old and old['status'] == 'tabular':
+                tables.remove_source_tables(output, relative)
+                tabular_changed = True
+            if old and old['status'] in ('ok', 'vuoto') and not changed_config and old['size'] == stat.st_size and old['mtime'] == stat.st_mtime_ns and not verify:
                 counters['invariati'] += 1
                 continue
             if progress:
                 progress(relative)
             sha = sha_file(path)
-            if old and old['status'] == 'ok' and not changed_config and old['sha'] == sha:
+            if old and old['status'] in ('ok', 'vuoto') and not changed_config and old['sha'] == sha:
                 db.execute('UPDATE sources SET size=?,mtime=? WHERE id=?', (stat.st_size, stat.st_mtime_ns, old['id']))
                 counters['invariati'] += 1
                 continue
@@ -429,7 +554,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                        (sha, stat.st_size, stat.st_mtime_ns, path.suffix.lower(), sid))
             cache = f'testi/d{sid}-{sha[:16]}-{time.time_ns():x}.txt'
             cache_path = output / cache
-            warnings = []
+            warnings = list(extra_warnings)
             db.execute('SAVEPOINT source_build')
             try:
                 if stat.st_size > max_mib * 1024 * 1024:
@@ -437,6 +562,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                 index_source(db, sid, path, cache_path, cache, config, warnings, sha, progress)
                 db.execute('RELEASE source_build')
                 indexed.add(sid)
+                prose_changed = True
             except Exception as exc:
                 if isinstance(exc, sqlite3.Error) or (isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT}):
                     raise
@@ -453,15 +579,24 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                 db.execute('UPDATE sources SET status="non_estratto",warnings=?,root_node=?,cache=NULL,words=0 WHERE id=?',
                            (json_text(warnings), node, sid))
                 counters['errori'] += 1
-        for source in db.execute('SELECT id,path FROM sources').fetchall():
+                prose_changed = True
+        for source in db.execute('SELECT id,path,status FROM sources').fetchall():
             if source['path'] not in seen:
                 sid = source['id']
+                if source['status'] == 'tabular':
+                    tables.remove_source_tables(output, source['path'])
+                    tabular_changed = True
+                else:
+                    prose_changed = True
                 db.execute('DELETE FROM search WHERE rowid IN (SELECT id FROM nodes WHERE sid=? AND kind="passage")', (sid,))
                 db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
                 db.execute('DELETE FROM census WHERE sid=?', (sid,))
                 db.execute('DELETE FROM sources WHERE id=?', (sid,))
                 counters['rimossi'] += 1
+        if tabular_changed:
+            tables.detect_joins(output)
         rebuild_directories(db, config['fanout'])
+        set_meta(db, 'twin_aliases', json_text(twin_aliases))
         if meta(db, 'census') != census.VERSION:
             # An index from an earlier release, or new extraction rules: unchanged sources
             # keep their text and passages, only what they state is recorded again.
@@ -469,6 +604,19 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
             set_meta(db, 'census', census.VERSION)
         # A link names a file: whether it resolves depends on every source, so it is settled last.
         census.resolve_links(db)
+        twins = hygiene.detect_cache_twins(db, output, skipped_twin_info)
+        set_meta(db, 'twins', json_text(twins))
+        notices_by_path = json.loads(meta(db, 'candidate_notices', '{}'))
+        notices_by_path = {p: v for p, v in notices_by_path.items() if p in seen}
+        for sid in indexed:
+            srow = db.execute('SELECT path,cache,status FROM sources WHERE id=?', (sid,)).fetchone()
+            if srow and srow['status'] == 'ok' and srow['cache']:
+                found_notices = hygiene.detect_candidate_notices(srow['path'], output / srow['cache'])
+                if found_notices:
+                    notices_by_path[srow['path']] = found_notices
+                else:
+                    notices_by_path.pop(srow['path'], None)
+        set_meta(db, 'candidate_notices', json_text(notices_by_path))
         set_meta(db, 'schema', SCHEMA)
         set_meta(db, 'version', VERSION)
         try:
@@ -485,8 +633,12 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
         append(db, 'index_built', {'edition': meta(db, 'edition'), **counters})
         db.commit()
         counts = db.execute('SELECT count(*) n,coalesce(sum(words),0) words FROM sources').fetchone()
+        tab_n = db.execute('SELECT count(*) FROM sources WHERE status="tabular"').fetchone()[0]
+        twin_n = db.execute('SELECT count(*) FROM sources WHERE status="skipped_twin"').fetchone()[0]
         counters.update(fonti=counts['n'], parole=counts['words'],
                         passaggi=db.execute('SELECT count(*) FROM nodes WHERE kind="passage"').fetchone()[0],
+                        tabular_sources=tab_n, skipped_twins=twin_n,
+                        prose_changed=prose_changed, tabular_changed=tabular_changed,
                         secondi=round(time.perf_counter() - started, 3), configurazione=config,
                         indice=str(output))
     finally:
@@ -497,7 +649,8 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
 
 
 def build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=None,
-          excludes=(), verify=False, max_mib=2048, progress=None, force=False):
+          excludes=(), verify=False, max_mib=2048, progress=None, force=False,
+          tabular=None, prefer_text_twins=False):
     """One writer through database commit and publication of the visual preview."""
     root = root.resolve()
     target = (Path(output) if output else root / '_atlas').resolve()
@@ -520,4 +673,5 @@ def build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=N
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             raise AtlasError('Preparazione già in corso su questo indice; riprovare alla fine.') from exc
-        return _build(root, target, profile, words, fanout, excludes, verify, max_mib, progress, force)
+        return _build(root, target, profile, words, fanout, excludes, verify, max_mib, progress, force,
+                      tabular=tabular, prefer_text_twins=prefer_text_twins)

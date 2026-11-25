@@ -3,6 +3,11 @@
 ## Boundaries
 
 `atlas_core/extract.py` extracts normalized text and declared structure.
+`hygiene.py` detects conservative heuristic `.txt` headings (`origin = euristica`),
+stratified cross-format twins and non-executing inline `candidate_notice` lines.
+`tables.py` streams large `.csv`/`.tsv`/`.xlsx` files into `_atlas/tables.sqlite`
+with verbatim cell text, shadow numeric/ISO-date columns, external-content FTS5,
+inferred candidate joins and content-addressed row anchors (`table:NAME#KEY=VAL`).
 `index.py` stores source revisions, hierarchical nodes and FTS5 search data.
 `view.py` verifies sources and returns bounded text, provenance and continuations.
 `graph.py` creates candidate dependencies from lexical anchors and conditional
@@ -33,6 +38,7 @@ patching and embedded alternative CLI implementations have been removed.
 | atlas.toml / RULES.md | User configuration and agent policy |
 | guides/<path>/GUIDE.md | The owner's guidance per folder or document; in the workspace, never in sources |
 | sources / nodes / search | Derived index with hashes and provenance |
+| tables.sqlite | Derived streaming store for large tabular sources (`status = tabular`), shadow numeric/date columns and inferred join candidates |
 | dependencies | Rebuildable heuristic candidates |
 | census | Derived from the normalized text, per source; rebuilt when a source changes |
 | shared_notes | Durable observations with body, author, status, date and expiry |

@@ -16,6 +16,8 @@ PROFILES = {
 }
 DEFAULT_PROFILE = 'compatto'
 DEFAULT_BUDGET = 1600
+EXTRACTED_STATES = frozenset({'ok', 'vuoto', 'tabular'})
+ACCOUNTED_STATES = frozenset({'ok', 'vuoto', 'tabular', 'skipped_twin'})
 STOP = set('''a ad al alla alle allo ai agli anche ancora avere avendo che chi ci cio come con cosa da dal dalla dalle dei degli del della delle dello di do dove e ed era essere fa fra gli ha hai hanno ho i il in io la le lei lo loro lui ma mi mio ne nei nel nella nelle nello noi non o ogni per piu poco poi quale quando quanto queste questi questo qui se sei si sia siamo sono su sul sulla sulle tra tu un una uno vi voi the a an and are as at be been being by can could did do does each for from had has have how if in into is it its may more most no not of on or our out over should so some than that their them then there these they this those through to under up use used using was we were what when where which while who will with would you your also all about after before between only other such very much many been also che delle questo questa questi queste degli negli agli essere possono viene vengono modo esempio esempio esempio example examples return none true false def class function var const let public private void int new import from package end elif else print self value values data dati tipo type name nome tutti tutte tutto altra altro altri altre senza sullo dell nell all d l s t il le del della delle'''.split())
 GENERIC = set('introduzione conclusione conclusioni sintesi riassunto overview introduction conclusion summary note notes testo text contenuto content indice index untitled'.split())
 

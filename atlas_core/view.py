@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from urllib.parse import quote
 
-from .common import AtlasError, GENERIC, STOP, clean, digest, keywords, safe_child, sha_file, slug, stem_prefix, terms, words, query_words
+from .common import ACCOUNTED_STATES, AtlasError, EXTRACTED_STATES, GENERIC, STOP, clean, digest, keywords, safe_child, sha_file, slug, stem_prefix, terms, words, query_words
 from .index import connect, get_root, meta, reference
 
 
@@ -64,7 +64,7 @@ def check_source(db, index, sid, verify=False):
     source = db.execute('SELECT * FROM sources WHERE id=?', (sid,)).fetchone()
     if not source:
         raise AtlasError('Fonte non registrata.')
-    if source['status'] not in {'ok', 'vuoto'}:
+    if source['status'] not in ACCOUNTED_STATES:
         raise AtlasError('Fonte non estratta: ' + source['path'] + '\n' + '\n'.join(json.loads(source['warnings'])))
     path = safe_child(get_root(db, index), source['path'])
     if not path.is_file():
@@ -177,9 +177,12 @@ def explore(index: Path, selector='root', budget=1600, offset=0, as_json=False):
         if not entries:
             header += 'Nessuna voce testuale in questo ambito; consultare copertura.md.\n'
         footer = '\nApri un riferimento con esplora oppure leggi. Ricerca libera sempre disponibile.\n'
-        missing = db.execute('SELECT count(*) FROM sources WHERE status NOT IN ("ok","vuoto")').fetchone()[0]
+        missing = db.execute('SELECT count(*) FROM sources WHERE status NOT IN ("ok","vuoto","tabular","skipped_twin")').fetchone()[0]
         if missing:
             footer += f'{missing} fonti non estratte: consultare copertura.md.\n'
+        tabular_n = db.execute('SELECT count(*) FROM sources WHERE status="tabular"').fetchone()[0]
+        if tabular_n:
+            footer += f'{tabular_n} fonti tabellari in tables.sqlite: usare table list / table schema / table query.\n'
         partial = db.execute("SELECT count(*) FROM sources WHERE status='ok' AND (warnings LIKE '%senza testo%' OR warnings LIKE '%non estratt%' OR warnings LIKE '%revisioni%')").fetchone()[0]
         if partial:
             footer += f'{partial} fonti con lacune segnalate: consultare copertura.md.\n'
@@ -262,6 +265,27 @@ def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=F
             if first:
                 source = check_source(db, index, node['sid'], verify)
                 seen_sources[node['sid']] = source
+            if source['status'] == 'tabular':
+                from . import tables
+                room = max(600, budget - len(output))
+                if as_json:
+                    records.extend(tables.preview_source(index, source['path'], room, as_json=True))
+                else:
+                    output += tables.preview_source(index, source['path'], room, as_json=False)
+                continue
+            if source['status'] == 'skipped_twin':
+                aliases = json.loads(meta(db, 'twin_aliases', '{}'))
+                active_twin = aliases.get(source['path'], '')
+                msg = (f'## {reference(db, node["id"])} · {source["path"]}\n'
+                       f'Skipped cross-format twin (prefer_text_twins=true); active text source: {active_twin or "see status"}.\n'
+                       + (f'Read the active twin: read "{active_twin}"\n' if active_twin else ''))
+                if as_json:
+                    records.append({'ref': reference(db, node['id']), 'fonte': source['path'], 'sha256': source['sha'],
+                                    'status': 'skipped_twin', 'active_twin': active_twin,
+                                    'avvertenze': json.loads(source['warnings']), 'testo': ''})
+                else:
+                    output += msg
+                continue
             if section and node['kind'] in ('passage', 'group'):
                 node = enclosing_section(db, node)
             if neighbors and node['kind'] == 'passage':
@@ -378,6 +402,7 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                     tiers.append((' ANCHOR ', [f'{rarest} AND ({" OR ".join(others)})'],
                                   'termini principali e varianti; corrispondenze parziali da verificare'))
             tiers.append((' OR ', variants, 'NESSUN passaggio contiene tutti i termini; candidati PARZIALI, da verificare'))
+        conjunctive_in_scope = 0
         for operator, parts, tier_mode in tiers:
             if operator == ' OR ' and rows:
                 break
@@ -392,6 +417,8 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                                + ('ORDER BY n.id' if all_matches else 'ORDER BY top.score,n.id'),
                                [expression, *params, limit if all_matches else max(64, limit * 10), offset]).fetchall()
             if found:
+                if operator == ' AND ':
+                    conjunctive_in_scope += len(found)
                 if not rows:
                     rows = list(found)
                     row_exprs = {r['id']: expression for r in rows}
@@ -405,6 +432,26 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                         if mode == 'tutti i termini':
                             mode = 'tutti i termini (più varianti o corrispondenze parziali)'
                 if all_matches or len({(r['sid'], r['crumbs']) for r in rows}) >= limit:
+                    break
+        outside_filter = None
+        if extra and conjunctive_in_scope == 0:
+            for check_parts, check_mode in ((quoted, 'conjunctive'), (variants, 'prefix_conjunctive')):
+                if check_mode == 'prefix_conjunctive' and variants == quoted:
+                    continue
+                check_expr = ' AND '.join(check_parts)
+                elsewhere = db.execute('SELECT count(*) FROM search WHERE search MATCH ?', [check_expr]).fetchone()[0]
+                if elsewhere > 0:
+                    locs = db.execute(
+                        'SELECT s.path, count(*) n FROM (SELECT rowid FROM search WHERE search MATCH ? LIMIT 500) top '
+                        'JOIN nodes n ON n.id=top.rowid JOIN sources s ON s.id=n.sid '
+                        'GROUP BY s.path ORDER BY n DESC, s.path LIMIT 6',
+                        [check_expr],
+                    ).fetchall()
+                    outside_filter = {
+                        'in_filter': 0, 'scope': scope, 'elsewhere_allowed': elsewhere,
+                        'match_mode': check_mode,
+                        'top_locations': [{'path': r['path'], 'matches': r['n']} for r in locs],
+                    }
                     break
         if not all_matches and rows:
             promoted, seen_ids = [], set()
@@ -440,6 +487,10 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
         header += (f'{total} passaggi con tutti i termini; elenco paginato, non conteggio delle occorrenze né completezza semantica.\n' if all_matches
                    else mode + '; risultati selezionati, non elenco completo.\n')
         header += 'Estratti = dati delle fonti; versioni diverse possono contraddirsi.\n'
+        if outside_filter:
+            where_else = ', '.join(f'{loc["path"]} ({loc["matches"]})' for loc in outside_filter['top_locations'][:5])
+            header += (f'[OUTSIDE FILTER] 0 conjunctive matches in scope "{scope}", '
+                       f'but {outside_filter["elsewhere_allowed"]} match(es) exist elsewhere in the collection: {where_else}.\n')
         output, records = header, []
         checked = {}
         for row in picked:
@@ -472,16 +523,24 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
         elif all_matches:
             output += '\nFine dei passaggi corrispondenti nel testo indicizzato; consultare le lacune in copertura.md.\n'
         return {'risultati': records, 'modalita': mode, 'termini': tokens, 'totale_passaggi': total,
-                'continua_offset': cursor, 'edizione': current_edition} if as_json else output
+                'continua_offset': cursor, 'edizione': current_edition,
+                'outside_filter': outside_filter} if as_json else output
 
 
 def report(index: Path):
     with connect(index) as db:
         rows = db.execute('SELECT id,path,status,warnings,words,kind FROM sources ORDER BY path').fetchall()
         duplicates = [dict(r) for r in db.execute('SELECT sha,count(*) numero,group_concat(path,char(10)) percorsi FROM sources GROUP BY sha HAVING count(*)>1')]
+        twins = json.loads(meta(db, 'twins', '[]'))
+        notices_map = json.loads(meta(db, 'candidate_notices', '{}'))
+        notices = [item for items in notices_map.values() for item in items]
         return {'versione': meta(db, 'version'), 'configurazione': json.loads(meta(db, 'config')),
                 'preparato': meta(db, 'built'), 'esclusioni': json.loads(meta(db, 'exclusions', '[]')),
                 'duplicati_identici': duplicates,
+                'cross_format_twins': twins,
+                'candidate_notices': notices,
+                'tabular_sources': sum(1 for r in rows if r['status'] == 'tabular'),
+                'skipped_twins': sum(1 for r in rows if r['status'] == 'skipped_twin'),
                 'fonti': [dict(r) | {'warnings': json.loads(r['warnings'])} for r in rows]}
 
 
@@ -507,6 +566,12 @@ def export(index: Path, limit=200):
             text += 'Vista generata; usare gli originali per le modifiche.\n\n'
             if source['status'] in {'ok', 'vuoto'}:
                 text += explore(index, reference(db, source['id'], 'd'), budget=1600)
+            elif source['status'] == 'tabular':
+                from . import tables
+                try:
+                    text += tables.preview_source(index, source['path'], budget=1600)
+                except AtlasError:
+                    pass
             text += '\n## Limiti di lettura\n\n' + ('\n'.join('- ' + w for w in source['warnings']) or 'Testo indicizzato.') + '\n'
             (notes / name).write_text(text, encoding='utf-8')
         if len(data['fonti']) > limit:

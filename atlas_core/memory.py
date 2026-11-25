@@ -77,9 +77,12 @@ def note_uid(note):
 
 
 def binding(db, index, selector):
+    if str(selector).startswith('table:'):
+        from . import tables
+        return tables.make_anchor(index, str(selector))
     node = resolve(db, selector)
     if not node or node['kind'] != 'passage':
-        raise AtlasError('Use a passage reference from search/read, not a document or folder: ' + selector)
+        raise AtlasError('Use a passage reference from search/read (or table:NAME#KEY=VAL), not a document or folder: ' + selector)
     source = check_source(db, index, node['sid'], verify=True)
     return _binding(db, index, node, source)
 
@@ -99,7 +102,7 @@ def capture_quotes(db, index):
     for note in db.execute('SELECT id,explicit_refs FROM shared_notes').fetchall():
         refs, changed = json.loads(note['explicit_refs']), False
         for item in refs['sources'] + refs['targets']:
-            if 'quote' in item:
+            if 'quote' in item or item.get('kind') == 'table_anchor':
                 continue
             node_id = reconcile.exact(db, item)
             if node_id is None:
@@ -176,6 +179,8 @@ def sync_memory(db, index):
             continue
         picked = []
         for state in resolved['sources']:
+            if state['node'] is None:
+                continue
             if state['state'] == 'exact':
                 picked.append((state['node'], 'explicit / exact source revision', 'explicit', 100.0))
             elif state['state'] == 'relocated':
@@ -192,7 +197,7 @@ def sync_memory(db, index):
             db.execute('INSERT OR REPLACE INTO note_links VALUES(?,?,?,?,?)', (nid, note['id'], anchor, kind, score))
         for src in resolved['sources']:
             for dst in resolved['targets']:
-                if src['state'] in ACTIVE and dst['state'] in ACTIVE and src['node'] != dst['node']:
+                if src['state'] in ACTIVE and dst['state'] in ACTIVE and src['node'] is not None and dst['node'] is not None and src['node'] != dst['node']:
                     db.execute('INSERT OR REPLACE INTO manual_edges VALUES(?,?,?,?,?,?,?)',
                                (src['node'], dst['node'], note['kind'], note['title'], clean(note['body'], 220),
                                 100.0, note['id']))
@@ -415,6 +420,17 @@ def accept_rebind(index, note_id, author='reviewer'):
             for order, old in enumerate(refs[role]):
                 state = reconcile.resolve(db, index, old)
                 if state['state'] != 'drifted':
+                    continue
+                if old.get('kind') == 'table_anchor' and state['node'] is None:
+                    from . import tables
+                    new = tables.make_anchor(index, old.get('ref') or ('table:' + old.get('table', '')))
+                    new['history'] = old.get('history', []) + [dict(
+                        path=old['path'], sha256=old['sha256'], row_sha256=old.get('row_sha256', ''),
+                        raw_row_json=old.get('raw_row_json', ''), similarity=state['similarity'],
+                        flags=state['flags'], accepted_by=author, accepted_at=now())]
+                    refs[role][order] = new
+                    moved.append(dict(role=role, ref=new['ref'], path=new['path'],
+                                      similarity=state['similarity'], flags=state['flags']))
                     continue
                 node = db.execute('SELECT * FROM nodes WHERE id=?', (state['node'],)).fetchone()
                 source = check_source(db, index, node['sid'], verify=True)

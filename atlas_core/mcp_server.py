@@ -113,6 +113,29 @@ TOOLS = [
     _tool('explore', 'Structural map of a folder, document or heading: children with references.',
           {'reference': REF, 'offset': {'type': 'integer', 'minimum': 0},
            'max_chars': {'type': 'integer', 'minimum': 600, 'maximum': 100000}}),
+    _tool('table_list', 'List indexed tabular datasets in tables.sqlite with row/column counts, keys, candidate joins and source hashes.'),
+    _tool('table_schema', 'Inspect column types, original headers, distinct counts, non_numeric_rows, top filter values and candidate joins of one table.',
+          {'table': {'type': 'string'}}, ['table']),
+    _tool('table_query', 'Filter-aware full-text and structured SQL query over a tabular dataset (with optional joins, grouping, sorting, range filters and outside_filter check).',
+          {'table': {'type': 'string'}, 'query': {'type': 'string'},
+           'where': {'type': 'array', 'items': {'type': 'string'}, 'description': 'List of COL=VAL filters.'},
+           'exact': {'type': 'boolean'},
+           'min': {'type': 'array', 'items': {'type': 'string'}, 'description': 'List of COL=NUM/DATE lower bounds.'},
+           'max': {'type': 'array', 'items': {'type': 'string'}, 'description': 'List of COL=NUM/DATE upper bounds.'},
+           'joins': {'type': 'array', 'items': {'type': 'string'}, 'description': 'List of TABLE or TABLE:L=R joins.'},
+           'group_by': {'type': 'string'}, 'sort': {'type': 'string'},
+           'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200},
+           'offset': {'type': 'integer', 'minimum': 0},
+           'max_chars': {'type': 'integer', 'minimum': 600, 'maximum': 200000}}, ['table']),
+    _tool('table_count', 'Exact SQL row counts, group-by breakdowns and numeric min/avg/max/sum stats over a table with provenance and outside_filter check.',
+          {'table': {'type': 'string'}, 'query': {'type': 'string'},
+           'where': {'type': 'array', 'items': {'type': 'string'}},
+           'exact': {'type': 'boolean'},
+           'min': {'type': 'array', 'items': {'type': 'string'}},
+           'max': {'type': 'array', 'items': {'type': 'string'}},
+           'joins': {'type': 'array', 'items': {'type': 'string'}},
+           'by': {'type': 'string'}, 'stats': {'type': 'string'},
+           'limit': {'type': 'integer', 'minimum': 1, 'maximum': 500}}, ['table']),
     _tool('dependencies', 'Candidate related passages for references: typed relation, origin (reference = stated by a '
           'document, heuristic = lexical guess, explicit = a person linked it), cue sentence and its byte range.',
           {'references': REFS, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 1000}}, ['references']),
@@ -200,6 +223,29 @@ def _argv(name, a):
                 + (['--sezione'] if a.get('section') else []))
     if name == 'explore':
         return ['esplora', a.get('reference', 'root')] + flag('offset', '--offset') + flag('max_chars', '--max-chars')
+    if name == 'table_list':
+        return ['tabella', 'list']
+    if name == 'table_schema':
+        return ['tabella', 'schema', a['table']]
+    if name in ('table_query', 'table_count'):
+        cmd = ['tabella', 'query' if name == 'table_query' else 'count', a['table']]
+        if a.get('query'):
+            cmd.append(a['query'])
+        for item in a.get('where') or ():
+            cmd += ['--where', str(item)]
+        if a.get('exact'):
+            cmd.append('--exact')
+        for item in a.get('min') or ():
+            cmd += ['--min', str(item)]
+        for item in a.get('max') or ():
+            cmd += ['--max', str(item)]
+        for item in a.get('joins') or ():
+            cmd += ['--join', str(item)]
+        if name == 'table_query':
+            cmd += flag('group_by', '--group-by') + flag('sort', '--sort') + flag('limit', '--limit') + flag('offset', '--offset') + flag('max_chars', '--max-chars')
+        else:
+            cmd += flag('by', '--by') + flag('stats', '--stats') + flag('limit', '--limit')
+        return cmd
     if name == 'dependencies':
         return ['dipendenze', *a['references']] + flag('limit', '--limit')
     if name == 'status':

@@ -497,8 +497,9 @@ class Resolver:
     otherwise it is ambiguous and is reported, never guessed.
     """
 
-    def __init__(self, sources):
+    def __init__(self, sources, aliases=None):
         self.by_path, self.by_fold, self.by_name, self.by_stem = {}, {}, {}, {}
+        self.aliases = dict(aliases or {})
         for sid, path in sources:
             self.by_path[path] = sid
             self.by_fold.setdefault(path.casefold(), []).append((sid, path))
@@ -506,11 +507,15 @@ class Resolver:
             self.by_name.setdefault(name, []).append((sid, path))
             self.by_stem.setdefault(posixpath.splitext(name)[0], []).append((sid, path))
 
+    def _canonical(self, sid):
+        return self.aliases.get(sid, sid) if sid is not None else None
+
     def _exact(self, path):
         if path in self.by_path:
-            return self.by_path[path]
+            return self._canonical(self.by_path[path])
         same = self.by_fold.get(path.casefold(), [])
-        return same[0][0] if len(same) == 1 else None
+        mapped = {self._canonical(s) for s, _ in same}
+        return next(iter(mapped)) if len(mapped) == 1 else None
 
     def resolve(self, key, value, source_path):
         if key == 'url':
@@ -537,9 +542,10 @@ class Resolver:
             near = [c for c in candidates if posixpath.dirname(c[1]) == folder]
             if len(near) == 1:
                 candidates = near
-        if len(candidates) == 1:
-            return 'resolved', candidates[0][0]
-        return ('ambiguous', None) if candidates else ('missing', None)
+        mapped = sorted({self._canonical(c[0]) for c in candidates})
+        if len(mapped) == 1:
+            return 'resolved', mapped[0]
+        return ('ambiguous', None) if mapped else ('missing', None)
 
 
 def refresh(db, index, done=()):
@@ -559,7 +565,11 @@ def refresh(db, index, done=()):
 def resolve_links(db):
     """Point every stated link at its source, for the whole collection, after an index build."""
     sources = db.execute('SELECT id,path FROM sources').fetchall()
-    resolver = Resolver((s['id'], s['path']) for s in sources)
+    sid_by_path = {s['path']: s['id'] for s in sources}
+    row_aliases = db.execute("SELECT value FROM meta WHERE key='twin_aliases'").fetchone()
+    raw_aliases = json.loads(row_aliases[0]) if row_aliases else {}
+    aliases = {sid_by_path[p]: sid_by_path[t] for p, t in raw_aliases.items() if p in sid_by_path and t in sid_by_path}
+    resolver = Resolver(((s['id'], s['path']) for s in sources), aliases=aliases)
     path_of = {s['id']: s['path'] for s in sources}
     cache, changes = {}, []
     for row in db.execute("SELECT id,sid,key,value,state,target FROM census WHERE facet='link'").fetchall():

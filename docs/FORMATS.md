@@ -5,7 +5,9 @@
 | Markdown | ATX H1–H6 outside code fences | Setext/visual headings are plain text |
 | DOCX | Styles/outline levels, including inheritance | Normalized lines, not Word pages; no layout/images/notes |
 | PDF | Page text with optional pypdf | No OCR; no guaranteed table geometry |
-| XLSX | Sheet and row blocks, coordinates/formulas/cached values | No recalculation or merged-cell reconstruction |
+| XLSX | Small sheets: row blocks and formulas; large sheets (`>= 200` rows or `>= 512 KiB`): streamed into `tables.sqlite` with serial-date decoding and sparse coordinate alignment | No formula recalculation or merged-cell reconstruction |
+| CSV / TSV | Small files: text passages; large files (`>= 200` rows or `>= 512 KiB`) and relational sibling tables: streamed into `tables.sqlite` with verbatim text and shadow numeric/date columns | Leading-zero codes stay text; unparseable cells disclosed in `non_numeric_rows` |
+| Plain text (.txt) | Bounded passages; files `>= 800` words with 0 Markdown headings get conservative `origin = euristica` headings above bounded passages | Heuristic headings are candidates, not verified semantic labels |
 | PPTX | Slides and text | No speaker notes, images or chart interpretation |
 | HTML / EPUB | Headings / spine order | No external resource loading; scripts/styles excluded |
 | ODT | Declared headings | Embedded objects/layout excluded |

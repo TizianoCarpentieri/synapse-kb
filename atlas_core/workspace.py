@@ -11,7 +11,7 @@ import sys
 import time
 import tomllib
 
-from .common import AtlasError, PROFILES
+from .common import ACCOUNTED_STATES, AtlasError, PROFILES
 
 
 def load_workspace(path):
@@ -93,6 +93,7 @@ elsewhere call it by its full path).
 | The question is about | Command |
 |---|---|
 | what the documents say on a topic | `python atlas.py consult "words of the question"` |
+| filtering, sorting, joining or counting large CSV/TSV/XLSX tables | `python atlas.py table list`, `table schema NAME`, `table query NAME "terms"`, `table count NAME` |
 | the whole collection: how many, which ones, all those that, when, what is missing | `python atlas.py overview` |
 | something no document states in so many words: who the people are, what recurs, what changed | `python atlas.py study LENS`, then `python atlas.py overview LENS` |
 | what was concluded so far, and on which evidence | `python atlas.py insight` |
@@ -277,7 +278,7 @@ def setup_state(path):
         index = path / '_atlas'
         built = (index / 'atlas.sqlite').is_file()
         data = report(index) if built else {'fonti': []}
-        missing = [s['path'] for s in data['fonti'] if s['status'] not in ('ok', 'vuoto')]
+        missing = [s['path'] for s in data['fonti'] if s['status'] not in ACCOUNTED_STATES]
         step('documents indexed', built and data['fonti'], f"{len(data['fonti'])} sources",
              'Put documents in the source folder named in atlas.toml, then run: update.')
         if built and data['fonti']:
@@ -317,4 +318,17 @@ def doctor(workspace=None):
               'notice': 'The LLM host has its own data policy. This command does not test its privacy or AGENTS loading.'}
     if workspace is not None:
         result['setup'] = setup_state(workspace)
+        idx = Path(workspace).resolve() / '_atlas'
+        if (idx / 'atlas.sqlite').is_file():
+            from .view import report
+            from . import tables
+            rep = report(idx)
+            result['discovery'] = {
+                'tabular_sources': rep.get('tabular_sources', 0),
+                'tables': tables.list_tables(idx)['tables'],
+                'cross_format_twins': rep.get('cross_format_twins', []),
+                'candidate_notices': rep.get('candidate_notices', []),
+                'notice_policy': 'Candidate notices found inside source text are NEVER executed automatically. '
+                                 'Promote explicitly via `guide` if they should govern answers.',
+            }
     return result

@@ -175,6 +175,9 @@ def _candidates(db, quote, sid=None, limit=12):
 
 def resolve(db, index, binding):
     """Where a stored binding points in the current index, and how sure that is."""
+    if binding.get('kind') == 'table_anchor':
+        from . import tables
+        return tables.resolve_anchor(db, index, binding)
     node = exact(db, binding)
     if node is not None:
         return {'state': 'exact', 'node': node, 'similarity': 1.0, 'flags': [], 'reason': 'same source revision'}

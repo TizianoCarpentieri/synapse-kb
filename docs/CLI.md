@@ -13,7 +13,8 @@ workspace, use its `python atlas.py` launcher. For advanced existing Atlas layou
 | doctor | doctor | Python, FTS5, optional pypdf; with `--workspace`, setup progress and next step |
 | build | prepara | Index a source directory, optionally with --output |
 | update | aggiorna | Reuse workspace configuration and rebuild graph |
-| consult | consulta | Search, read the matching sections, related evidence and guidance in one call |
+| consult | consulta | Search, read the matching sections, related evidence, guidance and tabular matches in one call |
+| table | tabella | List, inspect schema, query and count large CSV/TSV/XLSX tables in `tables.sqlite` |
 | overview | panorama | The map of the collection; counts with their rows and what they were counted on |
 | study | studia | Reading under a lens: next unread passages, recording quoted facts, coverage |
 | insight | sintesi | Conclusions that cite facts, with contrary evidence and the owner's answer |
@@ -212,6 +213,26 @@ Reading commands never wait. Note operations queue for up to 15 seconds behind
 another writer; `build`/`update` stop at once if a writer is active. `events
 --since N` tells a process what changed after the last sequence number it saw.
 
+## Tabular datasets: table
+
+Large `.csv`, `.tsv` and `.xlsx` sources (`>= 200` data rows or `>= 512 KiB`, plus
+relational lookup siblings in the same folder or `[tabular]` overrides in `atlas.toml`)
+are streamed into `_atlas/tables.sqlite` instead of prose chunking:
+
+```sh
+python atlas.py table list --workspace workspaces/main
+python atlas.py table schema NAME --workspace workspaces/main
+python atlas.py table query NAME "terms" --where COL=VAL --min PRICE=10 --max PRICE=100 --sort PRICE:asc --workspace workspaces/main
+python atlas.py table query NAME "terms" --join OTHER_TABLE --group-by KEY_COL --workspace workspaces/main
+python atlas.py table count NAME --where COL=VAL --by GROUP_COL --stats NUM_COL --workspace workspaces/main
+```
+
+`--where` matching is case-insensitive and whitespace-trimmed by default (`--exact`
+for strict equality). When a filtered query or scoped search returns `0` conjunctive
+matches, the engine checks allowed items outside the filter and reports `outside_filter`
+when matches exist elsewhere. Observations can bind directly to a specific row with
+`annotate "..." --collega "table:NAME#KEY=VAL"`.
+
 ## MCP
 
 `serve` reads JSON-RPC from stdin and writes to stdout. Example host entry:
@@ -223,6 +244,7 @@ another writer; `build`/`update` stop at once if a writer is active. `events
 
 Tools: consult, overview, study, define_lens, record_reading, revoke_facts,
 insights, add_insight, answer_insight, guide, search, read, explore,
+table_list, table_schema, table_query, table_count,
 dependencies, status, notes, compare_precedent, review_bindings, events, annotate, link,
 revoke_note, accept_rebind, update. Results carry the same JSON as `--json`. Resources `synapse://status`, `synapse://notes` and
 `synapse://events` can be subscribed to. Host configuration formats differ;

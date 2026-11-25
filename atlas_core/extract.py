@@ -104,6 +104,12 @@ def plain(path: Path, warnings: list[str]):
         warnings.append('Decodifica fallback Windows-1252; verificare caratteri nell’originale.')
     suffix = path.suffix.lower()
     py = python_headings(path, enc, warnings) if suffix in {'.py', '.pyi'} else {}
+    heur = {}
+    if suffix == '.txt':
+        from .hygiene import heuristic_txt_headings
+        heur = heuristic_txt_headings(path, enc)
+        if heur:
+            warnings.append('Titoli stimati euristicamente dal formato del testo (origin=euristica); verificare nell’originale.')
     markdown = suffix in {'.md', '.markdown', '.mdx'}
     fence = None
     line_no = 1
@@ -112,6 +118,8 @@ def plain(path: Path, warnings: list[str]):
         if beginning:
             if line_no in py:
                 level, title, origin = py[line_no]
+            elif line_no in heur:
+                level, title, origin = heur[line_no]
             elif markdown:
                 mark = re.match(r'^ {0,3}(`{3,}|~{3,})', text)
                 if mark:

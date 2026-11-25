@@ -8,11 +8,11 @@ import re
 import sqlite3
 import sys
 
-from .common import AtlasError, DEFAULT_PROFILE, PROFILES, VERSION
+from .common import ACCOUNTED_STATES, AtlasError, DEFAULT_PROFILE, PROFILES, VERSION
 from .index import build
 from .view import explore, export, find, localize, read, report
 from .consult import consult
-from . import guides, overview, readings
+from . import guides, overview, readings, tables
 from .workspace import doctor, init_workspace, load_workspace, operation_lock
 from . import memory
 
@@ -36,7 +36,8 @@ def parser():
                'esporta': ['export'], 'annota': ['annotate'], 'collega': ['link'],
                'dipendenze': ['dependencies'], 'appunti': ['notes'], 'grafo': ['graph'],
                'eventi': ['events'], 'servi': ['serve'], 'consulta': ['consult'], 'guida': ['guide'],
-               'panorama': ['overview'], 'studia': ['study'], 'sintesi': ['insight'], 'precedente': ['precedent']}
+               'panorama': ['overview'], 'studia': ['study'], 'sintesi': ['insight'], 'precedente': ['precedent'],
+               'tabella': ['table']}
     for name, names in aliases.items():
         c = sub.add_parser(name, aliases=names)
         c.set_defaults(command=name)
@@ -176,14 +177,45 @@ def parser():
             c.add_argument('--remove', action='store_true')
             c.add_argument('--list', dest='list_all', action='store_true')
             c.add_argument('--author', default='owner')
+        elif name == 'tabella':
+            c.add_argument('azione', nargs='?', default='list',
+                           choices=('list', 'elenco', 'schema', 'query', 'cerca', 'count', 'conta'),
+                           help='list/elenco, schema, query/cerca, or count/conta.')
+            c.add_argument('nome', nargs='?', help='Table name (for schema, query, count).')
+            c.add_argument('testo', nargs='?', help='Optional full-text query terms.')
+            c.add_argument('--where', action='append', default=[], metavar='COL=VAL')
+            c.add_argument('--exact', action='store_true', help='Case-sensitive exact --where equality.')
+            c.add_argument('--min', dest='min_vals', action='append', default=[], metavar='COL=NUM')
+            c.add_argument('--max', dest='max_vals', action='append', default=[], metavar='COL=NUM')
+            c.add_argument('--join', dest='joins', action='append', default=[], metavar='TABLE[:L=R]')
+            c.add_argument('--group-by', dest='group_by', metavar='COL')
+            c.add_argument('--by', '--per', dest='by', metavar='COL')
+            c.add_argument('--stats', metavar='NUM_COL')
+            c.add_argument('--sort', metavar='relevance|COL:asc|COL:desc')
+            c.add_argument('--limit', type=int)
+            c.add_argument('--offset', type=int, default=0)
+            c.add_argument('--max-chars', type=int, default=8000)
     return p
 
 
 def update(source, index, profile=DEFAULT_PROFILE, **kwargs):
     from .graph import build_dependencies
+    from .index import connect, meta, set_meta
     from .visuals import export_graph
     result = build(source, output=index, profile=profile, **kwargs)
-    result['dependencies'] = build_dependencies(index)
+    skip_graph = False
+    if not result.get('prose_changed', True) and not kwargs.get('force'):
+        with connect(index, write=True) as db:
+            if memory.exists(db) and meta(db, 'graph_edition') is not None:
+                db.execute('BEGIN IMMEDIATE')
+                memory.sync_memory(db, index)
+                set_meta(db, 'graph_edition', meta(db, 'edition'))
+                db.commit()
+                skip_graph = True
+    if skip_graph:
+        result['dependencies'] = {'skipped': True, 'reason': 'only tabular sources changed'}
+    else:
+        result['dependencies'] = build_dependencies(index)
     memory.backup(index)
     readings.backup(index)  # coverage and the state of every quote follow the sources
     result['visuals'] = export_graph(index)
@@ -223,7 +255,9 @@ def run(args):
         if not args.no_build:
             work, source, config = load_workspace(work)
             with operation_lock(work / '_atlas'):
-                result['build'] = update(source, work / '_atlas', config['profile'], excludes=config['excludes'])
+                result['build'] = update(source, work / '_atlas', config['profile'], excludes=config['excludes'],
+                                         tabular=config.get('tabular'),
+                                         prefer_text_twins=bool(config.get('prefer_text_twins', False)))
         return result
     if args.command in ('prepara', 'aggiorna'):
         if args.command == 'prepara':
@@ -238,7 +272,9 @@ def run(args):
         with operation_lock(index):
             return update(source, index, args.profilo or config.get('profile', DEFAULT_PROFILE),
                           words=args.parole, fanout=args.rami, excludes=config.get('excludes', []) + args.escludi,
-                          verify=args.verifica, max_mib=args.max_mib, force=args.ricostruisci)
+                          verify=args.verifica, max_mib=args.max_mib, force=args.ricostruisci,
+                          tabular=config.get('tabular'),
+                          prefer_text_twins=bool(config.get('prefer_text_twins', False)))
     index = get_index(args)
     if not (index / 'atlas.sqlite').is_file():
         raise AtlasError('Index missing. Run init or update; from the repository pass --workspace workspaces/main.')
@@ -326,6 +362,31 @@ def query(a, index):
             return data
         text = find(index, a.richiesta, a.ambito, a.limit, a.max_chars, False, a.tutti, a.offset, a.edizione)
         return (guides.format_chain(guidance) if guidance else '') + (memory.format_related(relations) if relations else '') + text
+    if a.command == 'tabella':
+        action = a.azione
+        if action in ('list', 'elenco'):
+            data = tables.list_tables(index)
+            return data if a.json else tables.format_list(data)
+        if not a.nome:
+            raise AtlasError(f'table {action} requires a table name. Run `table list` first.')
+        if action == 'schema':
+            data = tables.table_schema(index, a.nome)
+            return data if a.json else tables.format_schema(data)
+        if action in ('query', 'cerca'):
+            data = tables.query_table(
+                index, a.nome, text=a.testo, where=a.where, exact=a.exact,
+                min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
+                group_by=a.group_by, sort=a.sort,
+                limit=a.limit if a.limit is not None else 20, offset=a.offset, max_chars=a.max_chars,
+            )
+            return data if a.json else tables.format_query(data)
+        if action in ('count', 'conta'):
+            data = tables.count_table(
+                index, a.nome, text=a.testo, where=a.where, exact=a.exact,
+                min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
+                by=a.by, stats=a.stats, limit=a.limit if a.limit is not None else 50,
+            )
+            return data if a.json else tables.format_count(data)
     if a.command == 'leggi':
         a.riferimenti = localize(index, a.riferimenti)
         data = read(index, a.riferimenti, a.max_chars, a.offset, a.verifica, True, a.vicini, a.sezione)
@@ -333,7 +394,9 @@ def query(a, index):
         if a.json:
             given = set()
             for record in data:
-                record['related'] = memory.related(index, [record['ref']], a.related_limit) if not a.no_graph else None
+                is_tab = str(record.get('ref', '')).startswith('table:')
+                record['related'] = (memory.related(index, [record['ref']], a.related_limit)
+                                     if (not a.no_graph and not is_tab and record.get('status') != 'skipped_twin') else None)
                 # Each guide once per response, on the first record it applies to.
                 own = guides.chain(index, [record['fonte']]) if guidance else None
                 if own:
@@ -342,7 +405,7 @@ def query(a, index):
                 record['guidance'] = own
             return data
         text = read(index, a.riferimenti, a.max_chars, a.offset, a.verifica, False, a.vicini, a.sezione)
-        refs = [r['ref'] for r in data]
+        refs = [r['ref'] for r in data if not str(r.get('ref', '')).startswith('table:') and r.get('status') != 'skipped_twin']
         relations = memory.related(index, refs, a.related_limit) if refs and not a.no_graph else None
         return (guides.format_chain(guidance) if guidance else '') + (memory.format_related(relations) if relations else '') + text
     if a.command == 'guida':
@@ -362,7 +425,18 @@ def query(a, index):
         result['guides'] = guides.listing(index)
         if a.json:
             return result
-        return (f"{len(result['fonti'])} sources; {sum(s['status'] not in ('ok','vuoto') for s in result['fonti'])} not extracted.\n"
+        not_ext = sum(s['status'] not in ACCOUNTED_STATES for s in result['fonti'])
+        extra = []
+        if result.get('tabular_sources'):
+            extra.append(f"{result['tabular_sources']} tabular (tables.sqlite)")
+        if result.get('skipped_twins'):
+            extra.append(f"{result['skipped_twins']} skipped twin(s)")
+        elif result.get('cross_format_twins'):
+            extra.append(f"{len(result['cross_format_twins'])} cross-format twin pair(s) detected")
+        if result.get('candidate_notices'):
+            extra.append(f"{len(result['candidate_notices'])} candidate notice(s) for review")
+        extra_str = (' · ' + ', '.join(extra)) if extra else ''
+        return (f"{len(result['fonti'])} sources; {not_ext} not extracted{extra_str}.\n"
                 f"Coverage: {index / 'copertura.md'}\nNotes: {len(result['notes'])}; "
                 f"with bindings to review: {sum(bool(n['stale_bindings']) for n in result['notes'])} (notes --review).")
     if a.command == 'esporta':

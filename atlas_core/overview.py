@@ -19,8 +19,8 @@ import posixpath
 import re
 import sqlite3
 
-from . import census
-from .common import AtlasError, clean, query_words, safe_child, sha_file
+from . import census, tables
+from .common import ACCOUNTED_STATES, AtlasError, EXTRACTED_STATES, clean, query_words, safe_child, sha_file
 from .index import connect, get_root, meta, reference
 from .view import read_bytes, resolve
 
@@ -91,7 +91,9 @@ def completeness(db, index, scope):
     """What the counts were counted on, and what they could not see."""
     rows = db.execute('SELECT s.id,s.path,s.status,s.warnings,s.size,s.mtime,s.sha FROM sources s '
                       f"WHERE {scope['where']} ORDER BY s.path", scope['params']).fetchall()
-    unread = [r['path'] for r in rows if r['status'] not in ('ok', 'vuoto')]
+    unread = [r['path'] for r in rows if r['status'] not in ACCOUNTED_STATES]
+    tabular_sources = [r['path'] for r in rows if r['status'] == 'tabular']
+    skipped_twins = [r['path'] for r in rows if r['status'] == 'skipped_twin']
     gaps = [r['path'] for r in rows if r['status'] == 'ok' and any(sign in r['warnings'] for sign in GAP_SIGNS)]
     changed, checked = [], len(rows) <= FRESHNESS_LIMIT
     if checked:
@@ -106,8 +108,10 @@ def completeness(db, index, scope):
                 changed.append(row['path'])
     passages = db.execute("SELECT count(*) FROM nodes n JOIN sources s ON s.id=n.sid WHERE n.kind='passage' AND "
                           + scope['where'], scope['params']).fetchone()[0]
+    read_count = sum(1 for r in rows if r['status'] in EXTRACTED_STATES)
     result = {'scope': scope['label'], 'edition': meta(db, 'edition'), 'built': meta(db, 'built'),
-              'sources': len(rows), 'read': len(rows) - len(unread), 'passages': passages,
+              'sources': len(rows), 'read': read_count, 'passages': passages,
+              'tabular_sources': tabular_sources, 'skipped_twins': skipped_twins,
               'not_extracted': unread, 'with_gaps': gaps, 'changed_since_index': changed, 'freshness_checked': checked,
               'complete': not (unread or gaps or changed) and checked}
     result['statement'] = _statement(result)
@@ -119,9 +123,14 @@ def _some(paths, limit=6):
 
 
 def _statement(c):
+    extra = ''
+    if c.get('tabular_sources'):
+        extra += f" Tabular sources in tables.sqlite ({len(c['tabular_sources'])}): {_some(c['tabular_sources'])}."
+    if c.get('skipped_twins'):
+        extra += f" Skipped duplicate twins ({len(c['skipped_twins'])}): {_some(c['skipped_twins'])}."
     if c['complete']:
         return (f"Counted on all {c['sources']} sources in scope ({c['passages']} passages); "
-                'none changed since the index was built. Files added after the last update are not included.')
+                f"none changed since the index was built. Files added after the last update are not included.{extra}")
     parts = [f"Counted on {c['read']} of {c['sources']} sources ({c['passages']} passages)."]
     if c['not_extracted']:
         parts.append('NOT READ: ' + _some(c['not_extracted']) + '.')
@@ -131,7 +140,7 @@ def _statement(c):
         parts.append('CHANGED SINCE THE INDEX, counts describe the earlier text: ' + _some(c['changed_since_index']) + '. Run update.')
     if not c['freshness_checked']:
         parts.append('Sources were not compared with the index (too many for one call): run update --verifica.')
-    return ' '.join(parts) + ' The counts below do not cover what is listed here.'
+    return ' '.join(parts) + ' The counts below do not cover what is listed here.' + extra
 
 
 def _listing(db, index, where, params, limit, offset, extend=None):
@@ -346,10 +355,11 @@ def _sources(db, index, scope, key, limit, offset):
     if key is None:
         folders = {}
         for row in rows:
-            entry = folders.setdefault(_folder_of(row['path'], scope['folder']), {'documents': 0, 'words': 0, 'not_extracted': 0})
+            entry = folders.setdefault(_folder_of(row['path'], scope['folder']), {'documents': 0, 'words': 0, 'not_extracted': 0, 'tabular': 0})
             entry['documents'] += 1
             entry['words'] += row['words'] or 0
-            entry['not_extracted'] += row['status'] not in ('ok', 'vuoto')
+            entry['not_extracted'] += row['status'] not in ACCOUNTED_STATES
+            entry['tabular'] += row['status'] == 'tabular'
         groups = [{'value': name} | folders[name] for name in sorted(folders)]
         kinds = {}
         for row in rows:
@@ -447,11 +457,16 @@ def summary(index, scope='root', budget=6000, as_json=False):
         relations = {r['value']: r['rows'] for r in _relations(db, index, scope, None, 100, 0)['groups']}
         from . import memory, readings
         notes = [dict(r) for r in db.execute('SELECT status,count(*) n FROM shared_notes GROUP BY status')] if memory.exists(db) else []
+        tab_prefix = scope['label'] if scope['where'] == 's.id=?' else scope['folder']
+        tab_summary = tables.overview_tables(index, scope_prefix='' if scope['label'] == 'whole collection' else tab_prefix.split(' · ')[0])
+        twins = json.loads(meta(db, 'twins', '[]'))
         data = {'scope': scope['label'],
                 'collection': {'sources': len(sources), 'read': done['read'], 'passages': done['passages'],
                                'words': sum(r['words'] or 0 for r in sources), 'built': done['built'],
                                'kinds': dict(sorted(kinds.items(), key=lambda item: (-item[1], item[0])))},
                 'completeness': done,
+                'tables': tab_summary,
+                'cross_format_twins': twins,
                 'folders': [{'folder': name} | folders[name] for name in sorted(folders)],
                 'field_keys': keys, 'fields': fields,
                 'links': links['totals'] | {'orphans': orphans, 'most_cited': links['groups']},
@@ -486,13 +501,40 @@ def render_summary(data, budget):
     if data['readings']['lenses']:
         from . import readings
         sections.append(readings.render_overview(data['readings']))
+    if data.get('tables'):
+        tblock = ['## Tables — structured datasets in tables.sqlite']
+        for t in data['tables'][:16]:
+            pk = ', '.join(t['primary_key_cols']) or 'none'
+            sheet = f' (sheet: {t["sheet"]})' if t['sheet'] else ''
+            line = f"{t['name']}{sheet}: {t['row_count']} rows, {t['col_count']} cols, keys=[{pk}] ({t['source_path']})"
+            tblock.append(clean(line, 155))
+            if t['top_groups']:
+                g = t['top_groups'][0]
+                top_s = ', '.join(f"{clean(str(v), 25)} ({n})" for v, n in g['top'][:4])
+                tblock.append(f"  {g['column']} ({g['distinct']} values): {top_s}")
+            if t['numeric_ranges']:
+                nr = t['numeric_ranges'][0]
+                tblock.append(f"  {nr['column']}: {nr['min']}..{nr['max']}" + (f" (avg {nr['avg']:.2f})" if nr['avg'] is not None else ''))
+            if t['candidate_joins']:
+                tblock.append('  candidate joins: ' + '; '.join(t['candidate_joins'][:4]))
+        tblock.append('→ table list | table schema NAME | table query NAME "TERMS" | table count NAME')
+        sections.append(tblock)
+    if data.get('cross_format_twins'):
+        twblock = ['## Cross-format twins detected (same stem + verified word overlap)']
+        for tw in data['cross_format_twins'][:10]:
+            state = 'skipped (prefer_text_twins)' if tw['skipped'] else 'both indexed'
+            twblock.append(f"- {tw['pdf']} ↔ {tw['text']} ({state})")
+        sections.append(twblock)
     contents = ['## Contents — headings the documents state themselves']
     for folder in data['folders']:
         contents.append(f"{folder['folder'] or '(top level)'}/ — {folder['sources']} documents, {folder['words']} words")
         base = folder['folder']
         for doc in folder['documents'][:12]:
             name = doc['path'][len(base) + 1:] if base and doc['path'].startswith(base + '/') else doc['path']
-            flag = '' if doc['status'] in ('ok', 'vuoto') else ' [NOT READ]'
+            flag = ('' if doc['status'] in ('ok', 'vuoto')
+                    else ' [TABULAR]' if doc['status'] == 'tabular'
+                    else ' [SKIPPED TWIN]' if doc['status'] == 'skipped_twin'
+                    else ' [NOT READ]')
             when = f" ({doc['date']})" if doc['date'] else ''
             contents.append('  ' + clean(f"{name}{when}{flag}: " + ' · '.join(doc['headings']), 148) if doc['headings']
                             else f'  {name}{when}{flag}')

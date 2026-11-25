@@ -20,7 +20,7 @@ from .relations import CUES, MARKDOWN_LINK, REFERENCE_CUE, analyze, sentence_spa
 from .census import FRONT_MATTER_FILES, QUOTES, WIKILINK, Resolver
 from . import events
 
-DOMAIN_GENERIC = STOP | GENERIC | set("document documents file files section sections page pages example examples note notes testo documento documenti sezione capitolo pagina pagine righe esempio informazione informazioni generale procedura procedure prerequisite prerequisites exception exceptions condition conditions conditional rule rules workflow workflows standard scope general prerequisito prerequisiti eccezione eccezioni condizione condizioni vincolo vincoli regola regole ambito".split())
+DOMAIN_GENERIC = STOP | GENERIC | set("document documents file files section sections page pages example examples note notes testo documento documenti sezione capitolo pagina pagine righe esempio informazione informazioni generale procedura procedure prerequisite prerequisites exception exceptions condition conditions conditional rule rules workflow workflows standard scope general prerequisito prerequisiti eccezione eccezioni condizione condizioni vincolo vincoli regola regole ambito verso presso tramite entro oltre sopra sotto contro durante mediante circa fino dopo prima davanti dietro attorno intorno lungo secondo attraverso nonostante malgrado oppure ovvero quindi dunque inoltre invece tuttavia percio pertanto comunque cioe ossia".split())
 PATTERNS = [(kind, weight, pattern) for kind, _, weight, pattern in CUES]  # 0.1 name, kept for importers
 REFERENCE_SCORE = 60.0
 # A link listed in front matter says "related"; one written in a sentence says why.
@@ -352,7 +352,10 @@ def build_dependencies(index_dir: Path, max_out_per_node: int = 5) -> dict:
                         candidate_edges[src_idx].append((score, dst_idx, kind, best_anchor, cue_sent, (dst_idx, cue_meta), 'heuristic'))
 
         reference_count = 0
-        resolver = Resolver((sid, source['path']) for sid, source in sources.items())
+        raw_aliases = json.loads(meta(db, 'twin_aliases', '{}'))
+        sid_by_path = {source['path']: sid for sid, source in sources.items()}
+        twin_aliases = {sid_by_path[p]: sid_by_path[t] for p, t in raw_aliases.items() if p in sid_by_path and t in sid_by_path}
+        resolver = Resolver(((sid, source['path']) for sid, source in sources.items()), aliases=twin_aliases)
         body_start = {r['sid']: r['start'] for r in db.execute("SELECT sid,start FROM census WHERE facet='body'")}
         for src_idx, dst_idx, kind, anchor, cue, score, evidence in explicit_references(passages, passage_text, resolver, body_start):
             candidate_edges[src_idx].append((score, dst_idx, kind, anchor, cue, evidence, 'reference'))
