@@ -73,7 +73,32 @@ def init_workspace(path, source=None, demo=False, rules_file=None, profile='comp
     (path / 'RULES.md').write_text(rules or DEFAULT_RULES, encoding='utf-8')
     (path / 'guides').mkdir(exist_ok=True)
     (path / 'AGENTS.md').write_text(WORKSPACE_AGENTS, encoding='utf-8')
+    write_launcher(path)
     return path
+
+
+def write_launcher(work: Path, launch: Path | None = None):
+    """Write a portable `atlas.py` inside a workspace so it works from any directory."""
+    if launch is None:
+        cand = Path(sys.argv[0]).resolve()
+        if cand.is_file() and cand.suffix in ('.py', '.pyz') and cand.name in ('atlas.py', 'atlas.pyz'):
+            launch = cand
+        else:
+            repo_atlas = Path(__file__).resolve().parents[1] / 'atlas.py'
+            launch = repo_atlas if repo_atlas.is_file() else None
+    if launch is None or not launch.is_file() or launch.suffix not in ('.py', '.pyz'):
+        return None
+    import_path = launch if launch.suffix == '.pyz' else launch.parent
+    target = Path(work) / 'atlas.py'
+    target.write_text(
+        'import os, runpy, sys\n'
+        'named = any(a.split("=")[0] in ("--workspace", "--indice", "--index") for a in sys.argv[1:])\n'
+        'if len(sys.argv) > 1 and not named and sys.argv[1] not in ("init", "inizia", "build", "prepara", "--version", "-h", "--help"):\n'
+        '    sys.argv += ["--workspace", os.path.dirname(os.path.abspath(__file__))]\n'
+        'sys.path.insert(0, ' + repr(str(import_path)) + ')\nrunpy.run_path(' + repr(str(launch)) + ", run_name='__main__')\n",
+        encoding='utf-8',
+    )
+    return target
 
 
 WORKSPACE_AGENTS = '''# Synapse KB workspace

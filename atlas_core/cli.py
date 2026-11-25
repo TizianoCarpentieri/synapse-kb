@@ -9,12 +9,11 @@ import sqlite3
 import sys
 
 from .common import ACCOUNTED_STATES, AtlasError, DEFAULT_PROFILE, PROFILES, VERSION
-from .index import build
-from .view import explore, export, find, localize, read, report
-from .consult import consult
-from . import guides, overview, readings, tables
-from .workspace import doctor, init_workspace, load_workspace, operation_lock
-from . import memory
+from .workspace import doctor, init_workspace, load_workspace, operation_lock, write_launcher
+
+_NOTE_KINDS = ('correzione_agente', 'eccezione_deroga', 'prerequisito_vincolo',
+               'biforcazione_caso', 'ambito_applicazione', 'sostituzione_versione',
+               'appunto_condiviso', 'precedente')
 
 def parser():
     p = argparse.ArgumentParser(description='Synapse KB: local document evidence and agent onboarding (alpha).')
@@ -97,7 +96,7 @@ def parser():
                 c.add_argument('--ancora', default='Explicit link')
             c.add_argument('--author', default='agent')
             c.add_argument('--status', choices=('proposed', 'confirmed'), default='proposed')
-            c.add_argument('--tipo', choices=memory.KINDS, default='correzione_agente')
+            c.add_argument('--tipo', choices=_NOTE_KINDS, default='correzione_agente')
             c.add_argument('--expires', help='Expiration date YYYY-MM-DD, interpreted in UTC.')
         elif name == 'dipendenze':
             c.add_argument('riferimenti', nargs='+')
@@ -200,7 +199,8 @@ def parser():
 
 def update(source, index, profile=DEFAULT_PROFILE, **kwargs):
     from .graph import build_dependencies
-    from .index import connect, meta, set_meta
+    from .index import build, connect, meta, set_meta
+    from . import memory, readings
     from .visuals import export_graph
     result = build(source, output=index, profile=profile, **kwargs)
     skip_graph = False
@@ -243,15 +243,7 @@ def run(args):
         # A tiny portable launcher preserves the configured rules workspace and avoids shell quoting.
         launch = Path(sys.argv[0]).resolve()
         if launch.is_file() and launch.suffix in ('.py', '.pyz'):
-            import_path = launch if launch.suffix == '.pyz' else launch.parent
-            # Works from any current directory: it names its own workspace unless the caller names one.
-            (work / 'atlas.py').write_text(
-                'import os, runpy, sys\n'
-                'named = any(a.split("=")[0] in ("--workspace", "--indice", "--index") for a in sys.argv[1:])\n'
-                'if len(sys.argv) > 1 and not named and sys.argv[1] not in ("init", "inizia", "build", "prepara", "--version", "-h", "--help"):\n'
-                '    sys.argv += ["--workspace", os.path.dirname(os.path.abspath(__file__))]\n'
-                'sys.path.insert(0, ' + repr(str(import_path)) + ')\nrunpy.run_path(' + repr(str(launch)) + ", run_name='__main__')\n",
-                encoding='utf-8')
+            write_launcher(work, launch)
         if not args.no_build:
             work, source, config = load_workspace(work)
             with operation_lock(work / '_atlas'):
@@ -306,10 +298,38 @@ def dispatch(args, index):
 
 
 def query(a, index):
-    from .visuals import export_graph
-    from . import events
     if hasattr(a, 'related_limit') and not 0 <= a.related_limit <= 50:
         raise AtlasError('--related-limit must be between 0 and 50.')
+    if a.command == 'tabella':
+        from . import tables
+        action = a.azione
+        if action in ('list', 'elenco'):
+            data = tables.list_tables(index)
+            return data if a.json else tables.format_list(data)
+        if not a.nome:
+            raise AtlasError(f'table {action} requires a table name. Run `table list` first.')
+        if action == 'schema':
+            data = tables.table_schema(index, a.nome)
+            return data if a.json else tables.format_schema(data)
+        if action in ('query', 'cerca'):
+            data = tables.query_table(
+                index, a.nome, text=a.testo, where=a.where, exact=a.exact,
+                min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
+                group_by=a.group_by, sort=a.sort,
+                limit=a.limit if a.limit is not None else 20, offset=a.offset, max_chars=a.max_chars,
+            )
+            return data if a.json else tables.format_query(data)
+        if action in ('count', 'conta'):
+            data = tables.count_table(
+                index, a.nome, text=a.testo, where=a.where, exact=a.exact,
+                min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
+                by=a.by, stats=a.stats, limit=a.limit if a.limit is not None else 50,
+            )
+            return data if a.json else tables.format_count(data)
+    from . import events, guides, memory, overview
+    from .consult import consult
+    from .view import explore, export, find, localize, read, report
+    from .visuals import export_graph
     guided = lambda paths: guides.chain(index, paths) if not a.no_guide else None
     if a.command == 'panorama':
         if len(a.voci) > 3:
@@ -362,31 +382,6 @@ def query(a, index):
             return data
         text = find(index, a.richiesta, a.ambito, a.limit, a.max_chars, False, a.tutti, a.offset, a.edizione)
         return (guides.format_chain(guidance) if guidance else '') + (memory.format_related(relations) if relations else '') + text
-    if a.command == 'tabella':
-        action = a.azione
-        if action in ('list', 'elenco'):
-            data = tables.list_tables(index)
-            return data if a.json else tables.format_list(data)
-        if not a.nome:
-            raise AtlasError(f'table {action} requires a table name. Run `table list` first.')
-        if action == 'schema':
-            data = tables.table_schema(index, a.nome)
-            return data if a.json else tables.format_schema(data)
-        if action in ('query', 'cerca'):
-            data = tables.query_table(
-                index, a.nome, text=a.testo, where=a.where, exact=a.exact,
-                min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
-                group_by=a.group_by, sort=a.sort,
-                limit=a.limit if a.limit is not None else 20, offset=a.offset, max_chars=a.max_chars,
-            )
-            return data if a.json else tables.format_query(data)
-        if action in ('count', 'conta'):
-            data = tables.count_table(
-                index, a.nome, text=a.testo, where=a.where, exact=a.exact,
-                min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
-                by=a.by, stats=a.stats, limit=a.limit if a.limit is not None else 50,
-            )
-            return data if a.json else tables.format_count(data)
     if a.command == 'leggi':
         a.riferimenti = localize(index, a.riferimenti)
         data = read(index, a.riferimenti, a.max_chars, a.offset, a.verifica, True, a.vicini, a.sezione)
@@ -498,6 +493,8 @@ def _payload(file, inline):
 
 
 def study_command(a, index):
+    from . import readings
+    from .view import localize
     if sum((_given(a, 'define', 'define_json'), _given(a, 'record', 'record_json'), _given(a, 'revoke'),
             _given(a, 'confirm'), _given(a, 'alias'), a.show)) > 1:
         raise AtlasError('Use one of --define, --record, --revoke, --confirm, --alias or --show.')
@@ -528,6 +525,7 @@ def study_command(a, index):
 
 
 def insight_command(a, index):
+    from . import readings
     if sum((_given(a, 'add', 'add_json'), a.react is not None, a.revoke is not None)) > 1:
         raise AtlasError('Use one of --add, --react or --revoke.')
     if _given(a, 'add', 'add_json'):

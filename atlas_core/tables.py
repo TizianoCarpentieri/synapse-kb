@@ -1209,6 +1209,7 @@ def table_schema(index: Path, name: str, allowed_paths=None) -> dict:
                 'original_name': c['original_name'],
                 'type': c['inferred_type'],
                 'distinct_count': c['distinct_count'],
+                'distinct_exact': bool(c['is_filterable'] or c['is_key_candidate'] or c['distinct_count'] <= MAX_FILTER_DISTINCT),
                 'null_count': c['null_count'],
                 'non_numeric_rows': c['non_numeric_rows'],
                 'min': c['min_val'],
@@ -1871,9 +1872,13 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                 fts_cols = [c for c in cols if c['in_fts']]
                 weights = ', '.join(str(c['fts_weight']) for c in fts_cols)
                 score_expr = f'bm25("{tm["fts_table"]}", {weights})' if weights else '0'
+                # Probe only high-signal key/title/category columns (weight >= 4.0) when
+                # present, avoiding noisy matches buried inside long prose descriptions.
+                hi_cols = [c['col_name'] for c in fts_cols if c['fts_weight'] >= 4.0]
+                col_prefix = ('{' + ' '.join(hi_cols) + '} : ') if (hi_cols and len(hi_cols) < len(fts_cols)) else ''
                 probe_query_text = query
                 for mname, pref in (('conjunctive', False), ('prefix_conjunctive', True)):
-                    expr = _fts_expr(tokens, prefix=pref)
+                    expr = col_prefix + '(' + _fts_expr(tokens, prefix=pref) + ')' if col_prefix else _fts_expr(tokens, prefix=pref)
                     rows = tdb.execute(
                         f'SELECT t0._rowid_src, t0.* FROM "{tm["fts_table"]}" f '
                         f'JOIN "{tm["data_table"]}" t0 ON t0.rowid = f.rowid '
@@ -1885,27 +1890,30 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                         mode = mname
                         break
                 # Mixed prose+table queries (e.g. "tax deduction solar panel"): if full AND
-                # has 0 hits, probe with the distinctive terms that actually exist in this table.
+                # has 0 hits, probe high-signal columns with the distinctive terms present here.
                 if not sample_rows and len(tokens) >= 2:
                     present = []
-                    max_df = max(25, min(2000, int(tm['row_count'] * 0.15)))
-                    for tok in tokens:
+                    for tok in tokens[:8]:
                         if len(tok) < 4:
                             continue
                         safe = '"' + tok.replace('"', '""') + '"'
+                        probe_tok = (col_prefix + safe) if col_prefix else safe
                         cnt = len(tdb.execute(
-                            f'SELECT rowid FROM "{tm["fts_table"]}" WHERE "{tm["fts_table"]}" MATCH ? LIMIT ?',
-                            (safe, max_df + 1),
+                            f'SELECT rowid FROM "{tm["fts_table"]}" WHERE "{tm["fts_table"]}" MATCH ? LIMIT 201',
+                            (probe_tok,),
                         ).fetchall())
-                        if 0 < cnt <= max_df:
+                        if cnt > 0:
                             present.append((cnt, -len(tok), tok))
                     if present:
                         present.sort()
-                        chosen_toks = [t for _, _, t in present[:3]]
+                        # Prefer rarest tokens (<= 200 hits); keep broader high-signal token only if needed
+                        rare = [t for c, _, t in present if c <= 200][:3]
+                        chosen_toks = rare or [present[0][2]]
                         for op, tag in ((' AND ', 'matching_terms: '), (' OR ', 'any_matching_term: ')):
                             if op == ' OR ' and len(chosen_toks) < 2:
                                 break
-                            expr = op.join('"' + t.replace('"', '""') + '"' for t in chosen_toks)
+                            inner = op.join('"' + t.replace('"', '""') + '"' for t in chosen_toks)
+                            expr = f'{col_prefix}({inner})' if col_prefix else inner
                             rows = tdb.execute(
                                 f'SELECT t0._rowid_src, t0.* FROM "{tm["fts_table"]}" f '
                                 f'JOIN "{tm["data_table"]}" t0 ON t0.rowid = f.rowid '
@@ -2213,8 +2221,9 @@ def format_schema(data: dict) -> str:
         if c['non_numeric_rows']:
             stats += f' · {c["non_numeric_rows"]} unparseable'
         orig = f' [header: "{c["original_name"]}"]' if c['original_name'] != c['col_name'] else ''
+        d_str = str(c['distinct_count']) if c.get('distinct_exact', True) else f'>{MAX_FILTER_DISTINCT}'
         lines.append(
-            f'- {c["col_name"]}{orig}: {c["type"]} · distinct={c["distinct_count"]}'
+            f'- {c["col_name"]}{orig}: {c["type"]} · distinct={d_str}'
             f' · nulls={c["null_count"]}{stats}'
             + (f' · ({", ".join(flags)})' if flags else '')
         )
