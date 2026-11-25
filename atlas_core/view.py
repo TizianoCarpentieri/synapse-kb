@@ -489,6 +489,43 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                             mode = 'tutti i termini (più varianti o corrispondenze parziali)'
                 if all_matches or len({(r['sid'], r['crumbs']) for r in rows}) >= limit:
                     break
+        direct_conj_ids = {r['id'] for r in rows} if conjunctive_in_scope > 0 else set()
+        matched_bridges = []
+        row_via = {}
+        if not all_matches:
+            from . import bridges as bridges_mod
+            matched_bridges = bridges_mod.match_query(index, query, role=role, db=db)
+            if matched_bridges:
+                b_hits = bridges_mod.expand_prose_candidates(
+                    db, index, matched_bridges, scope_extra, scope_params, vis_extra, vis_params,
+                    limit_per_bridge=max(4, limit),
+                )
+                if b_hits:
+                    if direct_conj_ids:
+                        # Exact/prefix conjunctive matches strictly first; bridge candidates append without starving them.
+                        seen_ids = {r['id'] for r in rows}
+                        for br_row, via in b_hits:
+                            if br_row['id'] not in seen_ids:
+                                rows.append(br_row)
+                                seen_ids.add(br_row['id'])
+                                row_via[br_row['id']] = via
+                    else:
+                        # No direct conjunctive hits: place confirmed bridge hits ahead of loose partial/OR fallback.
+                        new_rows, seen_ids = [], set()
+                        for br_row, via in b_hits:
+                            if br_row['id'] not in seen_ids:
+                                new_rows.append(br_row)
+                                seen_ids.add(br_row['id'])
+                                row_via[br_row['id']] = via
+                        for old_row in rows:
+                            if old_row['id'] not in seen_ids:
+                                new_rows.append(old_row)
+                                seen_ids.add(old_row['id'])
+                        if not rows:
+                            mode = 'via ' + ', '.join(dict.fromkeys(b['via'] for b in matched_bridges))
+                        else:
+                            mode = mode + ' (+ ' + ', '.join(dict.fromkeys(b['via'] for b in matched_bridges)) + ')'
+                        rows = new_rows
         outside_filter = None
         if scope_extra and conjunctive_in_scope == 0:
             vis_j = ' JOIN nodes n ON n.id=search.rowid' if vis_extra else ''
@@ -513,37 +550,56 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
         if not all_matches and rows:
             promoted, seen_ids = [], set()
             for row in rows:
-                if row['end'] - row['start'] < 400:
+                orig_id = row['id']
+                if orig_id in row_exprs and row['end'] - row['start'] < 400:
                     lead = db.execute(
                         'SELECT n.*,s.path,? score FROM search JOIN nodes n ON n.id=search.rowid JOIN sources s ON s.id=n.sid '
                         'WHERE search MATCH ? AND n.parent=? AND n.kind="passage" AND n.start<? ORDER BY n.start LIMIT 1',
-                        (row['score'], row_exprs[row['id']], row['parent'], row['start'])).fetchone()
+                        (row['score'], row_exprs[orig_id], row['parent'], row['start'])).fetchone()
                     if lead is not None:
                         row = lead
                 if row['id'] not in seen_ids:
+                    if orig_id in row_via and row['id'] not in row_via:
+                        row_via[row['id']] = row_via[orig_id]
+                    if orig_id in direct_conj_ids:
+                        direct_conj_ids.add(row['id'])
                     promoted.append(row)
                     seen_ids.add(row['id'])
             rows = promoted
         # First diversify by top-level branch, source and section heading, then fill from remaining distinct headings.
-        counts, branch_counts, seen_headings, picked, secondary, repeated = {}, {}, set(), [], [], []
-        for row in rows:
-            heading_key = (row['sid'], row['crumbs'])
-            branch = row['path'].split('/', 1)[0]
-            if counts.get(row['sid'], 0) < 2 and branch_counts.get(branch, 0) < 2 and heading_key not in seen_headings:
-                picked.append(row)
-                counts[row['sid']] = counts.get(row['sid'], 0) + 1
-                branch_counts[branch] = branch_counts.get(branch, 0) + 1
-                seen_headings.add(heading_key)
-            elif heading_key not in seen_headings:
-                secondary.append(row)
-                seen_headings.add(heading_key)
-            else:
-                repeated.append(row)
-        picked = rows if all_matches else (picked + secondary + repeated)[:limit]
+        # Direct conjunctive matches always keep priority before bridge-expanded rows.
+        def _diversify(subset):
+            counts, branch_counts, seen_headings, picked_s, secondary_s, repeated_s = {}, {}, set(), [], [], []
+            for row in subset:
+                heading_key = (row['sid'], row['crumbs'])
+                branch = row['path'].split('/', 1)[0]
+                if counts.get(row['sid'], 0) < 2 and branch_counts.get(branch, 0) < 2 and heading_key not in seen_headings:
+                    picked_s.append(row)
+                    counts[row['sid']] = counts.get(row['sid'], 0) + 1
+                    branch_counts[branch] = branch_counts.get(branch, 0) + 1
+                    seen_headings.add(heading_key)
+                elif heading_key not in seen_headings:
+                    secondary_s.append(row)
+                    seen_headings.add(heading_key)
+                else:
+                    repeated_s.append(row)
+            return picked_s + secondary_s + repeated_s
+
+        if all_matches:
+            picked = rows
+        elif direct_conj_ids and row_via:
+            direct_rows = [r for r in rows if r['id'] not in row_via]
+            bridge_rows = [r for r in rows if r['id'] in row_via]
+            picked = (_diversify(direct_rows) + _diversify(bridge_rows))[:limit]
+        else:
+            picked = _diversify(rows)[:limit]
         header = '# Ricerca: ' + clean(query, 100) + '\n'
         header += (f'{total} passaggi con tutti i termini; elenco paginato, non conteggio delle occorrenze né completezza semantica.\n' if all_matches
                    else mode + '; risultati selezionati, non elenco completo.\n')
         header += 'Estratti = dati delle fonti; versioni diverse possono contraddirsi.\n'
+        if matched_bridges:
+            b_summary = ', '.join(f'{b["via"]} ({b["target_kind"]} -> {b["target_spec"]})' for b in matched_bridges[:4])
+            header += f'[BRIDGES APPLIED] {b_summary}.\n'
         if outside_filter:
             where_else = ', '.join(f'{loc["path"]} ({loc["matches"]})' for loc in outside_filter['top_locations'][:5])
             header += (f'[OUTSIDE FILTER] 0 conjunctive matches in scope "{scope}", '
@@ -560,16 +616,21 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
             excerpt = clean(raw[pos:pos + 340], 300)
             crumb = json.loads(row['crumbs'])
             title = crumb[-1] if crumb else label(row)
-            text = f'\n- {clean(title, 100)} → {reference(db, row["id"])}\n  {clean(row["path"], 170)}:{row["line"]}\n  {excerpt}\n'
+            via_label = row_via.get(row['id'])
+            via_tag = f'  [via: {via_label}]' if via_label else ''
+            text = f'\n- {clean(title, 100)} → {reference(db, row["id"])}{via_tag}\n  {clean(row["path"], 170)}:{row["line"]}\n  {excerpt}\n'
             reserve = 220 if all_matches else 160
             if not records and len(output) + len(text) + reserve > budget:
                 room = budget - len(output) - reserve - 45
-                text = f'\n- {reference(db, row["id"])} · {clean(row["path"], max(8, room))}\n'
+                text = f'\n- {reference(db, row["id"])} · {clean(row["path"], max(8, room))}{via_tag}\n'
             if len(output) + len(text) + reserve > budget:
                 break
             output += text
-            records.append({'ref': reference(db, row['id']), 'fonte': row['path'], 'inizio_byte': row['start'],
-                            'fine_byte': row['end'], 'riga': row['line'], 'titolo': title, 'estratto': excerpt})
+            rec = {'ref': reference(db, row['id']), 'fonte': row['path'], 'inizio_byte': row['start'],
+                   'fine_byte': row['end'], 'riga': row['line'], 'titolo': title, 'estratto': excerpt}
+            if via_label:
+                rec['via'] = via_label
+            records.append(rec)
         if not rows:
             output += '\nNessuna corrispondenza lessicale (no lexical match). Non prova l’assenza del concetto: provare sinonimi, termini più brevi oppure esplora.\n'
         elif not all_matches and len(records) < len(rows):
@@ -579,9 +640,15 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
             output += f'\nELENCO INCOMPLETO: ripetere la stessa ricerca --tutti --offset {cursor} --edizione {current_edition}\n'
         elif all_matches:
             output += '\nFine dei passaggi corrispondenti nel testo indicizzato; consultare le lacune in copertura.md.\n'
+        bridges_out = [
+            {'id': b['id'], 'via': b['via'], 'phrases': b['matched_phrases'],
+             'target_kind': b['target_kind'], 'target_spec': b['target_spec']}
+            for b in matched_bridges
+        ]
         return {'risultati': records, 'modalita': mode, 'termini': tokens, 'totale_passaggi': total,
                 'continua_offset': cursor, 'edizione': current_edition,
-                'outside_filter': outside_filter} if as_json else output
+                'outside_filter': outside_filter, 'conjunctive_hits': conjunctive_in_scope,
+                'bridges': bridges_out} if as_json else output
 
 
 def report(index: Path, role=None):

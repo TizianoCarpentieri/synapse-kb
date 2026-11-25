@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 
 from .common import ACCOUNTED_STATES, AtlasError, DEFAULT_PROFILE, PROFILES, VERSION
 from .workspace import doctor, init_workspace, load_workspace, operation_lock, write_launcher
@@ -14,6 +15,8 @@ from .workspace import doctor, init_workspace, load_workspace, operation_lock, w
 _NOTE_KINDS = ('correzione_agente', 'eccezione_deroga', 'prerequisito_vincolo',
                'biforcazione_caso', 'ambito_applicazione', 'sostituzione_versione',
                'appunto_condiviso', 'precedente')
+_FLAG_REASONS = ('no_answer', 'missing_info', 'wrong_terminology', 'ambiguous_scope',
+                 'outdated_source', 'possible_error', 'other')
 
 def parser():
     p = argparse.ArgumentParser(description='Synapse KB: local document evidence and agent onboarding (alpha).')
@@ -36,7 +39,8 @@ def parser():
                'dipendenze': ['dependencies'], 'appunti': ['notes'], 'grafo': ['graph'],
                'eventi': ['events'], 'servi': ['serve'], 'consulta': ['consult'], 'guida': ['guide'],
                'panorama': ['overview'], 'studia': ['study'], 'sintesi': ['insight'], 'precedente': ['precedent'],
-               'tabella': ['table'], 'ruolo': ['role']}
+               'tabella': ['table'], 'ruolo': ['role'], 'ponte': ['bridge'],
+               'segnala': ['flag'], 'calibra': ['calibrate']}
     for name, names in aliases.items():
         c = sub.add_parser(name, aliases=names)
         c.set_defaults(command=name)
@@ -44,6 +48,8 @@ def parser():
         c.add_argument('--indice', '--index', type=Path)
         c.add_argument('--role', '--ruolo', dest='role', metavar='NAME',
                        help='Consultation role from WORKSPACE/roles/NAME.toml (enforces visibility and permission).')
+        c.add_argument('--session', dest='session_id', metavar='ID',
+                       help='Optional session ID for redacted usage/review grouping (falls back to SYNAPSE_SESSION or 15-min window).')
         c.add_argument('--json', action='store_true')
         if name in ('prepara', 'aggiorna'):
             if name == 'prepara':
@@ -214,13 +220,51 @@ def parser():
             c.add_argument('--rules-file', type=Path)
             c.add_argument('--author', default='owner')
             c.add_argument('--force', action='store_true')
+        elif name == 'ponte':
+            c.add_argument('id', nargs='?', type=int, help='Optional bridge ID to inspect.')
+            c.add_argument('--add', action='store_true', help='Add a new lexical/semantic bridge.')
+            c.add_argument('--phrases', '--frasi', metavar='P1|P2', help='Pipe-separated whole expressions.')
+            c.add_argument('--kind', '--tipo', choices=('terms', 'path', 'section', 'table_filter'))
+            c.add_argument('--target', '--destinazione', metavar='SPEC', help='Target terms, path, path#Heading, or TABLE:COL=VAL.')
+            c.add_argument('--for-role', '--per-ruolo', dest='for_role', default='*', metavar='ROLE|*',
+                           help='Role scope of this bridge ("*" for all roles, or a specific role name).')
+            c.add_argument('--rationale', '--motivo', default='')
+            c.add_argument('--status', choices=('proposed', 'confirmed'), default='proposed')
+            c.add_argument('--filter-status', dest='filter_status', choices=('proposed', 'confirmed', 'review', 'revoked'))
+            c.add_argument('--confirm', type=int, metavar='ID', help='Human-confirm a proposed or review bridge.')
+            c.add_argument('--revoke', type=int, metavar='ID', help='Monotonely revoke a bridge.')
+            c.add_argument('--review', action='store_true', help='List bridges needing structural review.')
+            c.add_argument('--match', metavar='QUERY', help='Dry-run which confirmed bridges match QUERY.')
+            c.add_argument('--import', dest='import_file', type=Path, metavar='BRIDGES_JSON',
+                           help='Merge bridges exported in _atlas/bridges.json.')
+            c.add_argument('--keep-status', action='store_true', help='With --import: keep confirmed statuses (requires human --author).')
+            c.add_argument('--author', default='agent')
+        elif name == 'segnala':
+            c.add_argument('topic', help='Short plain-text description of the consultation gap or issue.')
+            c.add_argument('--reason', '--motivo', choices=_FLAG_REASONS, default='other')
+            c.add_argument('--note', '--nota', default='')
+            c.add_argument('--query', '--richiesta', default='')
+            c.add_argument('--ref', dest='cited_refs', action='append', default=[])
+            c.add_argument('--source', dest='flag_source', default='manual_flag', help=argparse.SUPPRESS)
+        elif name == 'calibra':
+            c.add_argument('azione', nargs='?', default='inspect',
+                           choices=('inspect', 'ispeziona', 'approve', 'approva', 'reject', 'rifiuta',
+                                    'apply', 'applica', 'queue', 'coda'),
+                           help='inspect/ispeziona, approve/approva, reject/rifiuta, apply/applica, or queue/coda.')
+            c.add_argument('voci', nargs='*', metavar='ID_OR_FILE',
+                           help='Proposal IDs (for approve/reject) or batch JSON file path (for apply).')
+            c.add_argument('--since-update', '--dopo-aggiornamento', dest='since_update', action='store_true',
+                           help='Scope inspect exclusively to sources/branches affected by the latest update.')
+            c.add_argument('--author', default='agent')
+            c.add_argument('--keep-queue', dest='keep_queue', action='store_true',
+                           help='With reject: keep linked review_queue.jsonl entries open.')
     return p
 
 
 def update(source, index, profile=DEFAULT_PROFILE, **kwargs):
     from .graph import build_dependencies
     from .index import build, connect, meta, set_meta
-    from . import memory, readings
+    from . import bridges, memory, readings
     from .visuals import export_graph
     result = build(source, output=index, profile=profile, **kwargs)
     skip_graph = False
@@ -238,6 +282,7 @@ def update(source, index, profile=DEFAULT_PROFILE, **kwargs):
         result['dependencies'] = build_dependencies(index)
     memory.backup(index)
     readings.backup(index)  # coverage and the state of every quote follow the sources
+    result['bridges'] = bridges.reconcile_bridges(index)
     result['visuals'] = export_graph(index)
     notes = [n for n in memory.notes(index) if n['active']]
     result['notes_to_review'] = sum(bool(n['stale_bindings']) for n in notes)
@@ -310,11 +355,21 @@ def mutates(a):
             (a.command == 'grafo' and (getattr(a, 'rebuild', False) or getattr(a, 'output', None) is None)) or
             (a.command == 'esporta' and getattr(a, 'output', None) is None) or
             (a.command == 'ruolo' and getattr(a, 'azione', '') in ('init', 'crea')) or
+            (a.command == 'ponte' and _given(a, 'add', 'confirm', 'revoke', 'import_file')) or
+            (a.command == 'calibra' and getattr(a, 'azione', 'inspect') not in ('queue', 'coda')) or
             (a.command == 'precedente' and _given(a, 'record', 'confirm_reuse')) or
             (a.command == 'studia' and _given(a, 'define', 'define_json', 'record', 'record_json', 'revoke', 'confirm', 'alias')) or
             (a.command == 'sintesi' and _given(a, 'add', 'add_json', 'react', 'revoke')) or
             (a.command == 'guida' and (a.set_text is not None or a.set_file is not None or a.remove)) or
             (a.command == 'appunti' and (a.revoke is not None or a.rebind is not None or a.import_file is not None)))
+
+
+def _log_usage_safe(index, **kwargs):
+    from . import telemetry
+    try:
+        telemetry.record_usage(index, **kwargs)
+    except (AtlasError, OSError, ValueError):
+        pass
 
 
 def dispatch(args, index):
@@ -332,6 +387,69 @@ def dispatch(args, index):
 def query(a, index, role=None):
     if hasattr(a, 'related_limit') and not 0 <= a.related_limit <= 50:
         raise AtlasError('--related-limit must be between 0 and 50.')
+    if a.command == 'segnala':
+        from . import telemetry
+        return telemetry.add_flag(
+            index, reason=a.reason, topic=a.topic, note=a.note, query=a.query,
+            cited_refs=a.cited_refs, role=role, session_id=getattr(a, 'session_id', None),
+            source=getattr(a, 'flag_source', 'manual_flag'),
+        )
+    if a.command == 'ponte':
+        from . import bridges
+        if role is not None and role.is_readonly:
+            raise AtlasError('Operation not permitted for readonly role: ' + role.name)
+        mut_ops = sum((bool(a.add), a.confirm is not None, a.revoke is not None, a.import_file is not None))
+        if mut_ops > 1:
+            raise AtlasError('Use one of --add, --confirm, --revoke, or --import.')
+        if a.add:
+            if not a.phrases or not a.kind or not a.target:
+                raise AtlasError('bridge --add requires --phrases "P1|P2", --kind terms|path|section|table_filter, and --target SPEC.')
+            return bridges.add_bridge(
+                index, a.phrases, a.kind, a.target, role_scope=a.for_role,
+                rationale=a.rationale, author=a.author, status=a.status,
+            )
+        if a.confirm is not None:
+            return bridges.confirm_bridge(index, a.confirm, a.author)
+        if a.revoke is not None:
+            return bridges.revoke_bridge(index, a.revoke, a.author)
+        if a.import_file is not None:
+            return bridges.import_bridges(index, a.import_file, a.author, a.keep_status)
+        if a.match is not None:
+            from . import roles as roles_mod
+            m_role = roles_mod.load_role(index, a.for_role) if a.for_role and a.for_role != '*' else None
+            matched = bridges.match_query(index, a.match, role=m_role)
+            return matched if a.json else bridges.format_bridges(matched)
+        st_filter = 'review' if a.review else a.filter_status
+        r_filter = a.for_role if a.for_role and a.for_role != '*' else None
+        items = bridges.list_bridges(index, a.id, status=st_filter, role_scope=r_filter)
+        return items if a.json else bridges.format_bridges(items)
+    if a.command == 'calibra':
+        from . import calibrate, telemetry
+        if role is not None and role.is_readonly:
+            raise AtlasError('Operation not permitted for readonly role: ' + role.name)
+        action = a.azione
+        if action in ('queue', 'coda'):
+            items = telemetry.read_review_queue(index, include_closed=False)
+            return items if a.json else calibrate.format_queue(items)
+        if action in ('inspect', 'ispeziona'):
+            data = calibrate.inspect(index, since_update=a.since_update)
+            return data if a.json else calibrate.format_inspect(data)
+        if action in ('approve', 'approva'):
+            try:
+                ids = [int(v) for v in a.voci]
+            except ValueError as exc:
+                raise AtlasError('calibrate approve expects numeric proposal IDs.') from exc
+            return calibrate.approve(index, ids, a.author)
+        if action in ('reject', 'rifiuta'):
+            try:
+                ids = [int(v) for v in a.voci]
+            except ValueError as exc:
+                raise AtlasError('calibrate reject expects numeric proposal IDs.') from exc
+            return calibrate.reject(index, ids, a.author, dismiss_queue=not a.keep_queue)
+        if action in ('apply', 'applica'):
+            if len(a.voci) != 1:
+                raise AtlasError('calibrate apply expects one JSON batch file path (or "-" for stdin).')
+            return calibrate.apply_batch(index, _payload(a.voci[0], None), a.author)
     if a.command == 'ruolo':
         from . import roles
         action = a.azione
@@ -365,6 +483,7 @@ def query(a, index, role=None):
             data = tables.table_schema(index, a.nome, allowed_paths=role)
             return data if a.json else tables.format_schema(data)
         if action in ('query', 'cerca'):
+            from . import telemetry
             data = tables.query_table(
                 index, a.nome, text=a.testo, where=a.where, exact=a.exact,
                 min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
@@ -372,13 +491,34 @@ def query(a, index, role=None):
                 limit=a.limit if a.limit is not None else 20, offset=a.offset, max_chars=a.max_chars,
                 allowed_paths=role,
             )
+            of = data.get('outside_filter')
+            _log_usage_safe(
+                index, command='table_query', role=role, session_id=getattr(a, 'session_id', None),
+                query=a.testo or '',
+                filters=telemetry.redact_filters(index, table=a.nome, where=a.where, min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins),
+                hit_count=data['returned'], conjunctive_hits=data.get('conjunctive_hits', data['returned']),
+                outside_filter_hits=of['elsewhere_allowed'] if of else 0,
+                outside_locations=of.get('top_locations', []) if of else [],
+                ms=data.get('ms', 0.0),
+            )
             return data if a.json else tables.format_query(data)
         if action in ('count', 'conta'):
+            from . import telemetry
             data = tables.count_table(
                 index, a.nome, text=a.testo, where=a.where, exact=a.exact,
                 min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
                 by=a.by, stats=a.stats, limit=a.limit if a.limit is not None else 50,
                 allowed_paths=role,
+            )
+            of = data.get('outside_filter')
+            _log_usage_safe(
+                index, command='table_count', role=role, session_id=getattr(a, 'session_id', None),
+                query=a.testo or '',
+                filters=telemetry.redact_filters(index, table=a.nome, where=a.where, min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins),
+                hit_count=data['count'], conjunctive_hits=data['count'],
+                outside_filter_hits=of['elsewhere_allowed'] if of else 0,
+                outside_locations=of.get('top_locations', []) if of else [],
+                ms=data.get('ms', 0.0),
             )
             return data if a.json else tables.format_count(data)
     from . import events, guides, memory, overview
@@ -413,8 +553,22 @@ def query(a, index, role=None):
     if a.command == 'sintesi':
         return insight_command(a, index, role=role)
     if a.command == 'consulta':
-        return consult(index, a.richiesta, localize(index, [a.ambito])[0], a.limit, a.max_chars,
-                       a.related_limit, not a.no_graph, not a.no_guide, a.json, role=role)
+        from . import telemetry
+        t0 = time.perf_counter()
+        scope_loc = localize(index, [a.ambito])[0]
+        metrics = {}
+        out = consult(index, a.richiesta, scope_loc, a.limit, a.max_chars,
+                      a.related_limit, not a.no_graph, not a.no_guide, a.json, role=role, metrics_out=metrics)
+        _log_usage_safe(
+            index, command='consult', role=role, session_id=getattr(a, 'session_id', None),
+            query=a.richiesta, filters=telemetry.redact_filters(index, scope=scope_loc),
+            hit_count=metrics.get('hit_count', 0), conjunctive_hits=metrics.get('conjunctive_hits', 0),
+            outside_filter_hits=metrics.get('outside_filter_hits', 0),
+            outside_locations=metrics.get('outside_locations', []),
+            ms=(time.perf_counter() - t0) * 1000.0,
+            refs_read=metrics.get('refs_read', []),
+        )
+        return out
     if a.command == 'esplora':
         a.riferimento = localize(index, [a.riferimento])[0]
         if not a.richiesta:
@@ -427,19 +581,39 @@ def query(a, index, role=None):
         a.tutti, a.edizione = False, None
         return query(a, index, role=role)
     if a.command == 'cerca':
+        from . import telemetry
+        t0 = time.perf_counter()
         a.ambito = localize(index, [a.ambito])[0]
         data = find(index, a.richiesta, a.ambito, a.limit, a.max_chars, True, a.tutti, a.offset, a.edizione, role=role)
         refs = [r['ref'] for r in data['risultati']]
         relations = memory.related(index, refs, a.related_limit, role=role) if refs and not a.no_graph else None
         guidance = guided([r['fonte'] for r in data['risultati']] + [guides.scope_of(index, a.ambito, role=role)])
+        of = data.get('outside_filter')
+        _log_usage_safe(
+            index, command='search', role=role, session_id=getattr(a, 'session_id', None),
+            query=a.richiesta, filters=telemetry.redact_filters(index, scope=a.ambito),
+            hit_count=len(data['risultati']), conjunctive_hits=data.get('conjunctive_hits', 0),
+            outside_filter_hits=of['elsewhere_allowed'] if of else 0,
+            outside_locations=of.get('top_locations', []) if of else [],
+            ms=(time.perf_counter() - t0) * 1000.0,
+            refs_read=refs,
+        )
         if a.json:
             data['related'], data['guidance'] = relations, guidance
             return data
         text = find(index, a.richiesta, a.ambito, a.limit, a.max_chars, False, a.tutti, a.offset, a.edizione, role=role)
         return (guides.format_chain(guidance) if guidance else '') + (memory.format_related(relations) if relations else '') + text
     if a.command == 'leggi':
+        from . import telemetry
+        t0 = time.perf_counter()
         a.riferimenti = localize(index, a.riferimenti)
         data = read(index, a.riferimenti, a.max_chars, a.offset, a.verifica, True, a.vicini, a.sezione, role=role)
+        _log_usage_safe(
+            index, command='read', role=role, session_id=getattr(a, 'session_id', None),
+            query='', filters={}, hit_count=len(data), conjunctive_hits=len(data),
+            ms=(time.perf_counter() - t0) * 1000.0,
+            refs_read=[r.get('ref', '') for r in data if r.get('ref')],
+        )
         guidance = guided([r['fonte'] for r in data])
         if a.json:
             given = set()

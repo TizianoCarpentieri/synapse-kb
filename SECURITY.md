@@ -26,6 +26,23 @@ as a cooperative guardrail, not an OS sandbox; isolate untrusted callers with
 OS/container filesystem boundaries or expose only a physically filtered export
 (`export --role NAME --output DIR`).
 
+## Telemetry redaction, inert review queue and human-approved calibration
+
+Usage telemetry (`_atlas/usage.jsonl`) is disabled by default and enabled only
+via `[telemetry] enabled = true` in `atlas.toml`, bounded by entry count, age,
+and file size. Emails, IBANs, tax IDs, phone numbers, long numeric IDs, and
+high-cardinality tabular key values are scrubbed deterministically before disk
+write; source text is never written to telemetry or review flags.
+
+`_atlas/review_queue.jsonl` is strictly inert: appending a flag via `flag` /
+`flag_for_review` (rate-limited for `readonly` sessions) never modifies
+`atlas.sqlite`, `guides/`, `roles/`, `RULES.md`, `bridges`, or `events`.
+Entries originating from `readonly` roles carry `trust = "untrusted_external"`,
+are treated as untrusted data during `calibrate inspect`, and never trigger
+automatic visibility expansion. Modifying `guides/`, `roles/`, `RULES.md`,
+confirming bridges, or applying calibration proposals requires an explicit human
+`--author NAME` (refusing `"agent"`).
+
 Report security issues through GitHub's private vulnerability reporting **if
 enabled for this repository**. If it is not available, open a minimal issue asking
 for a private reporting channel without posting exploit details or sensitive data.

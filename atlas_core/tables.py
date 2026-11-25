@@ -1655,6 +1655,7 @@ def query_table(index: Path, name: str, text: str | None = None, where=(), exact
             return rows[:limit], has_more
 
         raw_rows, has_more = _run(cte_sql, fts_join, text_clauses, text_params, score_expr)
+        direct_count = len(raw_rows)
         if not raw_rows and text:
             cte2, fj2, tc2, tp2, se2 = _text_match_sql(
                 base, base_cols, text, prefix=True, push_filters=filter_meta, need_score=need_bm25,
@@ -1663,9 +1664,64 @@ def query_table(index: Path, name: str, text: str | None = None, where=(), exact
                 raw_rows, has_more = _run(cte2, fj2, tc2, tp2, se2)
                 if raw_rows:
                     match_mode = 'prefix_conjunctive'
+                    direct_count = len(raw_rows)
+
+        # Confirmed bridges (terms / table_filter targeting this table): expand without starving direct matches.
+        row_via_map = {}
+        applied_bridges = []
+        if text:
+            from . import bridges as bridges_mod
+            role_obj = allowed_paths if hasattr(allowed_paths, 'allows_table') else None
+            matched_bridges = bridges_mod.match_query(index, text, role=role_obj)
+            relevant = [
+                b for b in matched_bridges
+                if b['target_kind'] == 'terms'
+                or (b['target_kind'] == 'table_filter'
+                    and b['target_spec'].split(':', 1)[0].strip().casefold() == base['name'].casefold())
+            ]
+            if relevant:
+                seen_rids = {r['_row'] for r in raw_rows}
+                for b in relevant:
+                    applied_bridges.append({
+                        'id': b['id'], 'via': b['via'], 'phrases': b['matched_phrases'],
+                        'target_kind': b['target_kind'], 'target_spec': b['target_spec'],
+                    })
+                    if len(raw_rows) >= limit:
+                        continue
+                    extra_rows = []
+                    if b['target_kind'] == 'table_filter':
+                        _, pairs = bridges_mod.parse_table_filter(b['target_spec'])
+                        b_where = list(where) + [f'{c}={v}' for c, v in pairs]
+                        bf_clauses, bf_params, _ = _build_filter_sql(
+                            b_where, exact, min_vals, max_vals, base['name'], available_aliases,
+                        )
+                        w_sql = (' WHERE ' + ' AND '.join(bf_clauses)) if bf_clauses else ''
+                        sql = (
+                            f'SELECT {", ".join(select_parts)} '
+                            f'FROM "{base["data_table"]}" t0 {j_sql}{w_sql}{group_sql} ORDER BY t0.rowid '
+                            f'LIMIT ? OFFSET ?'
+                        )
+                        extra_rows = tdb.execute(sql, [*bf_params, limit, offset]).fetchall()
+                    elif b['target_kind'] == 'terms':
+                        for pref_flag in (False, True):
+                            b_cte, b_fj, b_tc, b_tp, b_se = _text_match_sql(
+                                base, base_cols, b['target_spec'], prefix=pref_flag,
+                                push_filters=filter_meta, need_score=need_bm25,
+                            )
+                            cand_rows, _ = _run(b_cte, b_fj, b_tc, b_tp, b_se)
+                            if cand_rows:
+                                extra_rows = cand_rows
+                                break
+                    for er in extra_rows:
+                        if er['_row'] not in seen_rids and len(raw_rows) < limit:
+                            raw_rows.append(er)
+                            seen_rids.add(er['_row'])
+                            row_via_map[er['_row']] = b['via']
+                if direct_count == 0 and raw_rows:
+                    match_mode = 'via ' + ', '.join(dict.fromkeys(row_via_map.values()))
 
         outside = None
-        if not raw_rows and filter_meta:
+        if direct_count == 0 and filter_meta:
             outside = _outside_filter_check(tdb, base, base_cols, resolved_joins, text, filter_meta)
 
         # Compact cell truncation, collapse identical min/max pairs, & enforce char budget
@@ -1676,6 +1732,8 @@ def query_table(index: Path, name: str, text: str | None = None, where=(), exact
         min_max_bases = {c[:-5] for c in out_cols if c.endswith('__min') and (c[:-5] + '__max') in out_cols}
         for r in raw_rows:
             rec = {'_row': r['_row']}
+            if r['_row'] in row_via_map:
+                rec['_via'] = row_via_map[r['_row']]
             skip = set()
             for c in out_cols:
                 if c in skip:
@@ -1719,6 +1777,8 @@ def query_table(index: Path, name: str, text: str | None = None, where=(), exact
             'source_sha': base['source_sha'],
             'query': text,
             'match_mode': match_mode,
+            'conjunctive_hits': direct_count,
+            'bridges': applied_bridges,
             'joins': [{k: j[k] for k in ('left_table', 'left_col', 'right_col', 'cardinality', 'origin')} | {'right_table': j['table']['name']}
                       for j in resolved_joins],
             'grouped_by': effective_group,
@@ -1859,14 +1919,20 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
     tokens = [t for t in query_words(query) if not t.startswith('atlasexact')]
     if not tokens:
         return []
+    from . import bridges as bridges_mod
+    role_obj = allowed_paths if hasattr(allowed_paths, 'allows_table') else None
+    matched_bridges = bridges_mod.match_query(index, query, role=role_obj)
     hits = []
+    direct_tables = set()
     with connect_tables(index) as tdb:
         tables = [dict(r) for r in tdb.execute('SELECT * FROM tables_catalog ORDER BY row_count ASC')]
+        visible_by_name = {}
         for tm in tables:
             if not _allowed(tm['source_path'], allowed_paths, tm['name']):
                 continue
             if scope_prefix and not (tm['source_path'] == scope_prefix or tm['source_path'].startswith(scope_prefix.rstrip('/') + '/')):
                 continue
+            visible_by_name[tm['name'].casefold()] = tm
             cols = _table_columns(tdb, tm['name'])
             sample_rows = []
             mode = ''
@@ -1945,6 +2011,7 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                         break
             if not sample_rows:
                 continue
+            direct_tables.add(tm['name'].casefold())
             display_cols = [c['col_name'] for c in cols[:6]]
             compact = [{c: clean(str(r[c]), 90) for c in display_cols} | {'_row': r['_rowid_src']} for r in sample_rows]
             q_used = probe_query_text if tm['fts_table'] else query
@@ -1957,7 +2024,86 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                 'sample_rows': compact,
                 'command': f'table query {tm["name"]} "{q_escaped}"',
             })
-    return hits[:4]
+
+        # Confirmed bridges targeting tables (`table_filter` or `terms`): append without starving direct hits.
+        for b in matched_bridges:
+            if b['target_kind'] == 'table_filter':
+                try:
+                    tname, pairs = bridges_mod.parse_table_filter(b['target_spec'])
+                except AtlasError:
+                    continue
+                tm = visible_by_name.get(tname.casefold())
+                if tm is None:
+                    continue
+                cols = _table_columns(tdb, tm['name'])
+                cnames = {c['col_name'].casefold(): c['col_name'] for c in cols}
+                clauses, params, cmd_where = [], [], []
+                valid = True
+                for col, val in pairs:
+                    cn = cnames.get(col.casefold())
+                    if not cn:
+                        valid = False
+                        break
+                    clauses.append(f'LOWER(TRIM("{cn}")) = LOWER(TRIM(?))')
+                    params.append(val)
+                    cmd_where.append(f'--where "{cn}={val}"')
+                if not valid or not clauses:
+                    continue
+                sample_rows = tdb.execute(
+                    f'SELECT _rowid_src, * FROM "{tm["data_table"]}" WHERE ' + ' AND '.join(clauses) + ' ORDER BY rowid LIMIT ?',
+                    [*params, limit],
+                ).fetchall()
+                if not sample_rows:
+                    continue
+                display_cols = [c['col_name'] for c in cols[:6]]
+                compact = [{c: clean(str(r[c]), 90) for c in display_cols} | {'_row': r['_rowid_src']} for r in sample_rows]
+                hits.append({
+                    'table': tm['name'],
+                    'source_path': tm['source_path'],
+                    'row_count': tm['row_count'],
+                    'match_mode': f'via: {b["via"]}',
+                    'via': b['via'],
+                    'sample_rows': compact,
+                    'command': f'table query {tm["name"]} ' + ' '.join(cmd_where),
+                })
+            elif b['target_kind'] == 'terms':
+                btoks = [t for t in query_words(b['target_spec']) if not t.startswith('atlasexact')]
+                if not btoks:
+                    continue
+                for tkey, tm in visible_by_name.items():
+                    if tkey in direct_tables or not tm['fts_table']:
+                        continue
+                    cols = _table_columns(tdb, tm['name'])
+                    fts_cols = [c for c in cols if c['in_fts']]
+                    weights = ', '.join(str(c['fts_weight']) for c in fts_cols)
+                    score_expr = f'bm25("{tm["fts_table"]}", {weights})' if weights else '0'
+                    sample_rows = []
+                    for pref in (False, True):
+                        expr = _fts_expr(btoks, prefix=pref)
+                        rows = tdb.execute(
+                            f'SELECT t0._rowid_src, t0.* FROM "{tm["fts_table"]}" f '
+                            f'JOIN "{tm["data_table"]}" t0 ON t0.rowid = f.rowid '
+                            f'WHERE "{tm["fts_table"]}" MATCH ? ORDER BY {score_expr}, t0.rowid LIMIT ?',
+                            (expr, limit),
+                        ).fetchall()
+                        if rows:
+                            sample_rows = rows
+                            break
+                    if not sample_rows:
+                        continue
+                    display_cols = [c['col_name'] for c in cols[:6]]
+                    compact = [{c: clean(str(r[c]), 90) for c in display_cols} | {'_row': r['_rowid_src']} for r in sample_rows]
+                    q_escaped = b['target_spec'].replace('"', '\\"')
+                    hits.append({
+                        'table': tm['name'],
+                        'source_path': tm['source_path'],
+                        'row_count': tm['row_count'],
+                        'match_mode': f'via: {b["via"]}',
+                        'via': b['via'],
+                        'sample_rows': compact,
+                        'command': f'table query {tm["name"]} "{q_escaped}"',
+                    })
+    return hits[:6]
 
 
 def overview_tables(index: Path, scope_prefix: str = '', allowed_paths=None) -> list[dict]:
@@ -2257,8 +2403,9 @@ def format_query(data: dict) -> str:
             if vals:
                 lines.append(f'  {loc["table"]}.{loc["column"]}: {vals}')
     for row in data['rows']:
-        parts = [f'{k}={v}' for k, v in row.items() if k != '_row' and v not in ('', None)]
-        lines.append(f'- [row {row["_row"]}] ' + ' | '.join(parts))
+        parts = [f'{k}={v}' for k, v in row.items() if k not in ('_row', '_via') and v not in ('', None)]
+        via = f' · via: {row["_via"]}' if row.get('_via') else ''
+        lines.append(f'- [row {row["_row"]}{via}] ' + ' | '.join(parts))
     if data['continua_offset'] is not None:
         lines.append(f'More rows available: repeat with --offset {data["continua_offset"]}')
     return '\n'.join(lines) + '\n'

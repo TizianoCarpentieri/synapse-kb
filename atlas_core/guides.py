@@ -150,6 +150,9 @@ def listing(index, role=None):
 def save(index, scope, text, author='owner'):
     """Write one guide. The scope must be a folder or document of the indexed collection."""
     from . import events
+    author = (author or '').strip()
+    if not author or author.casefold() == 'agent':
+        raise AtlasError('Changing workspace guidance is a human decision: pass --author NAME (not "agent").')
     base = folder(index)
     if base is None:
         raise AtlasError('Guides belong to a workspace (a folder with atlas.toml). Run init first.')

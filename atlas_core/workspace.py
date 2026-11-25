@@ -122,6 +122,8 @@ elsewhere call it by its full path).
 | the whole collection: how many, which ones, all those that, when, what is missing | `python atlas.py overview` |
 | something no document states in so many words: who the people are, what recurs, what changed | `python atlas.py study LENS`, then `python atlas.py overview LENS` |
 | what was concluded so far, and on which evidence | `python atlas.py insight` |
+| flagging a gap or lexical mismatch for offline admin review | `python atlas.py flag "topic" --reason wrong_terminology` |
+| admin calibration: bridges, review queue, post-update audit | `python atlas.py calibrate inspect` (`--since-update`), `bridge`, `calibrate approve` |
 
 A search returns passages that contain the words: examples, never a total. Do
 not answer "how many" or "which ones" from search results, and do not open the

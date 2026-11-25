@@ -19,6 +19,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import threading
+import uuid
 
 from .common import AtlasError, VERSION
 from . import events
@@ -26,6 +27,12 @@ from . import events
 PROTOCOLS = ('2025-06-18', '2025-03-26', '2024-11-05')
 REF = {'type': 'string', 'description': 'Full hash-suffixed reference such as n12-1a2b3c4d, or a relative source path.'}
 REFS = {'type': 'array', 'items': REF, 'minItems': 1, 'maxItems': 64}
+FLAG_REASONS = ['no_answer', 'missing_info', 'wrong_terminology', 'ambiguous_scope', 'outdated_source', 'possible_error', 'other']
+# Tools allowed even under a `readonly` role despite `readOnlyHint: False` (inert review queue only).
+READONLY_EXTRA_TOOLS = frozenset({'flag_for_review'})
+# Admin-only calibration and bridge tools (never exposed to `readonly` roles).
+ADMIN_ONLY_TOOLS = frozenset({'bridges', 'add_bridge', 'confirm_bridge', 'revoke_bridge',
+                              'calibrate_inspect', 'calibrate_approve', 'calibrate_reject'})
 
 
 def _tool(name, description, properties=None, required=(), read_only=True):
@@ -166,6 +173,43 @@ TOOLS = [
     _tool('accept_rebind', 'Record that a named person accepted the proposed new passages of a note. '
           'Call only on that person\'s explicit instruction.',
           {'id': {'type': 'integer'}, 'reviewer': {'type': 'string'}}, ['id', 'reviewer'], read_only=False),
+    _tool('flag_for_review', 'Append a redacted, rate-limited issue flag to the inert review queue for offline '
+          'administrator review. Never modifies indexed knowledge, guides, bridges, or roles.',
+          {'reason': {'enum': FLAG_REASONS, 'description': 'Category of consultation gap or friction.'},
+           'topic': {'type': 'string', 'description': 'Short plain-text topic or issue summary (<=200 chars).'},
+           'note': {'type': 'string', 'description': 'Optional bounded plain-text context (<=800 chars).'},
+           'query': {'type': 'string', 'description': 'Optional user query (PII-redacted before saving).'},
+           'cited_refs': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 20}},
+          ['reason', 'topic'], read_only=False),
+    _tool('bridges', 'List lexical/semantic bridges (admin-only). Optional status or role filter.',
+          {'id': {'type': 'integer'},
+           'status': {'enum': ['proposed', 'confirmed', 'review', 'revoked']},
+           'role_scope': {'type': 'string'}}),
+    _tool('add_bridge', 'Add a lexical/semantic bridge mapping whole user expressions to corpus targets (admin-only). '
+          'Defaults to proposed; confirmed requires a named human author (never "agent").',
+          {'phrases': {'type': 'string', 'description': 'Pipe-separated whole expressions.'},
+           'target_kind': {'enum': ['terms', 'path', 'section', 'table_filter']},
+           'target_spec': {'type': 'string'},
+           'role_scope': {'type': 'string', 'description': '"*" or a specific role name.'},
+           'rationale': {'type': 'string'},
+           'status': {'enum': ['proposed', 'confirmed']},
+           'author': {'type': 'string'}},
+          ['phrases', 'target_kind', 'target_spec'], read_only=False),
+    _tool('confirm_bridge', 'Confirm a proposed or review bridge after human approval (admin-only; refuses author="agent").',
+          {'id': {'type': 'integer'}, 'author': {'type': 'string'}}, ['id', 'author'], read_only=False),
+    _tool('revoke_bridge', 'Monotonely revoke a bridge by ID (admin-only).',
+          {'id': {'type': 'integer'}, 'author': {'type': 'string'}}, ['id'], read_only=False),
+    _tool('calibrate_inspect', 'Deterministically aggregate review_queue.jsonl, usage.jsonl, broken bridges, drifted '
+          'bindings, and post-update changes into _atlas/calibrazione.md (admin-only).',
+          {'since_update': {'type': 'boolean'}}, read_only=False),
+    _tool('calibrate_approve', 'Approve and apply numbered calibration proposals from _atlas/calibrazione.md '
+          '(admin-only; requires named human author, never "agent").',
+          {'ids': {'type': 'array', 'items': {'type': 'integer'}, 'minItems': 1},
+           'author': {'type': 'string'}}, ['ids', 'author'], read_only=False),
+    _tool('calibrate_reject', 'Reject numbered calibration proposals from _atlas/calibrazione.md (admin-only).',
+          {'ids': {'type': 'array', 'items': {'type': 'integer'}, 'minItems': 1},
+           'author': {'type': 'string'},
+           'keep_queue': {'type': 'boolean'}}, ['ids', 'author'], read_only=False),
     _tool('update', 'Re-index the workspace sources after the user changed documents, then rebuild the graph.',
           {'verify': {'type': 'boolean'}}, read_only=False),
 ]
@@ -270,6 +314,31 @@ def _argv(name, a):
         return ['appunti', '--revoke', str(a['id'])] + flag('author', '--author')
     if name == 'accept_rebind':
         return ['appunti', '--rebind', str(a['id']), '--author', a['reviewer']]
+    if name == 'flag_for_review':
+        cmd = ['segnala', a['topic'], '--reason', a['reason'], '--source', 'flag_for_review']
+        cmd += flag('note', '--note') + flag('query', '--query')
+        for r in a.get('cited_refs') or ():
+            cmd += ['--ref', str(r)]
+        return cmd
+    if name == 'bridges':
+        cmd = ['ponte'] + ([str(a['id'])] if a.get('id') is not None else [])
+        cmd += flag('status', '--filter-status') + flag('role_scope', '--for-role')
+        return cmd
+    if name == 'add_bridge':
+        return (['ponte', '--add', '--phrases', a['phrases'], '--kind', a['target_kind'], '--target', a['target_spec']]
+                + flag('role_scope', '--for-role') + flag('rationale', '--rationale')
+                + flag('status', '--status') + flag('author', '--author'))
+    if name == 'confirm_bridge':
+        return ['ponte', '--confirm', str(a['id']), '--author', a['author']]
+    if name == 'revoke_bridge':
+        return ['ponte', '--revoke', str(a['id'])] + flag('author', '--author')
+    if name == 'calibrate_inspect':
+        return ['calibra', 'inspect'] + (['--since-update'] if a.get('since_update') else [])
+    if name == 'calibrate_approve':
+        return ['calibra', 'approve', *map(str, a['ids']), '--author', a['author']]
+    if name == 'calibrate_reject':
+        return (['calibra', 'reject', *map(str, a['ids']), '--author', a['author']]
+                + (['--keep-queue'] if a.get('keep_queue') else []))
     raise AtlasError('Unknown tool: ' + name)
 
 
@@ -279,6 +348,7 @@ class Server:
         self.index = Path(index)
         self.workspace = Path(workspace) if workspace else None
         self.role = roles.load_role(self.index, role_name)
+        self.session_id = 'mcp-' + uuid.uuid4().hex[:12]
         self.stdin = stdin or sys.stdin.buffer
         self.stdout = stdout or sys.stdout.buffer
         self.write_lock = threading.Lock()
@@ -294,8 +364,11 @@ class Server:
             if name == 'update' and not self.workspace:
                 continue
             if self.role is not None:
-                if self.role.is_readonly and not t['annotations']['readOnlyHint']:
-                    continue
+                if self.role.is_readonly:
+                    if name in ADMIN_ONLY_TOOLS:
+                        continue
+                    if not t['annotations']['readOnlyHint'] and name not in READONLY_EXTRA_TOOLS:
+                        continue
                 if name == 'events' and not self.role.allows_events:
                     continue
                 if name in ('notes', 'review_bindings') and self.role.exposure.get('notes', False) is False and self.role.exposure.get('precedents', False) is False:
@@ -438,7 +511,7 @@ class Server:
                 raise AtlasError('This server was started without --workspace; update is unavailable.')
             argv = ['aggiorna', '--workspace', str(self.workspace), '--quiet'] + role_flag + (['--verifica'] if arguments.get('verify') else [])
         else:
-            argv = _argv(name, arguments) + ['--json', '--indice', str(self.index)] + role_flag
+            argv = _argv(name, arguments) + ['--json', '--indice', str(self.index), '--session', self.session_id] + role_flag
         captured = io.StringIO()
         try:
             with contextlib.redirect_stderr(captured):

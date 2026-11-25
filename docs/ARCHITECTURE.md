@@ -23,7 +23,13 @@ on. `readings.py` owns lenses, the ledger of passages read, facts with
 verified quotes, and insights. See [OVERVIEW.md](OVERVIEW.md).
 `events.py` is the append-only journal. `roles.py` enforces optional per-role
 visibility globs, read-only mutation gates and derived-layer exposure boundaries
-(`WORKSPACE/roles/<name>.toml`). `mcp_server.py` exposes the
+(`WORKSPACE/roles/<name>.toml`). `bridges.py` stores controlled lexical/semantic
+bridges (`bridges` + `bridges_fts`, backed up to `_atlas/bridges.json`) and tracks
+structural target validity across `update`. `telemetry.py` handles opt-in PII-redacted
+usage logging (`_atlas/usage.jsonl`) and the inert, rate-limited review queue
+(`_atlas/review_queue.jsonl`). `calibrate.py` aggregates open friction/flags and
+post-update changes into `_atlas/calibrazione.md` for human-approved application.
+`mcp_server.py` exposes the
 CLI operations over MCP stdio (with immutable startup role binding via `--role`).
 `visuals.py` produces offline governance, topology and Obsidian snapshots.
 `workspace.py` and `cli.py` implement setup, configuration and command routing.
@@ -52,6 +58,9 @@ patching and embedded alternative CLI implementations have been removed.
 | facts / subject_aliases | Durable readings: attributed, proposed or confirmed, revocable; each quote stored with path, byte range and hash |
 | insights / reactions | Durable conclusions citing facts, with the coverage at the time and the owner's answers |
 | memory.json / appunti_condivisi.md | Generated backups/views; not independently authoritative |
+| bridges / bridges_fts / bridges.json | Durable lexical/semantic bridges (`uid` content-addressed, monotone `revoked`) |
+| usage.jsonl / review_queue.jsonl | Opt-in PII-redacted consultation telemetry and strictly inert review queue |
+| calibrazione.md / calibrazione.json | Generated offline calibration report and numbered proposals awaiting human approval |
 | panorama.md / letture.json / letture.md | Generated views of the census and of readings; not independently authoritative |
 | visuals/ | Bounded snapshots containing source excerpts; private by default |
 

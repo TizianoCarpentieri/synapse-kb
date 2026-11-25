@@ -16,6 +16,9 @@ workspace, use its `python atlas.py` launcher. For advanced existing Atlas layou
 | consult | consulta | Search, read the matching sections, related evidence, guidance and tabular matches in one call |
 | table | tabella | List, inspect schema, query and count large CSV/TSV/XLSX tables in `tables.sqlite` |
 | role | ruolo | List, initialize, and dry-run consultation roles in `roles/*.toml` |
+| bridge | ponte | Manage controlled lexical/semantic bridges (`terms`, `path`, `section`, `table_filter`) |
+| flag | segnala | Append a redacted, rate-limited issue flag to the inert `_atlas/review_queue.jsonl` |
+| calibrate | calibra | Inspect telemetry/queue/updates (`_atlas/calibrazione.md`) and apply human-approved changes |
 | overview | panorama | The map of the collection; counts with their rows and what they were counted on |
 | study | studia | Reading under a lens: next unread passages, recording quoted facts, coverage |
 | insight | sintesi | Conclusions that cite facts, with contrary evidence and the owner's answer |
@@ -257,6 +260,62 @@ notes and readings return a uniform `Not found` error, cross-boundary dependency
 edges are filtered before `limit` and `omitted` counts, and `export --role NAME --output DIR`
 writes a physically filtered HTML/JSON/Obsidian bundle with hidden sources omitted.
 
+## Lexical bridges, telemetry and calibration: bridge, flag, calibrate
+
+Confirmed bridges (`bridges` + `bridges_fts` in `atlas.sqlite`, backed up to
+`_atlas/bridges.json` with content-addressed `uid` and monotone `revoked`) expand
+whole-expression recall in `search`, `consult`, and `table query`/`probe` without
+starving exact conjunctive matches, labelling expanded candidates `via: bridge #<id>`.
+Only bridges whose target satisfies the active role's `[visibility]` are applied.
+
+```sh
+python atlas.py bridge --add --phrases "drywall|gypsum board" --kind terms --target "plasterboard" --for-role "*" --rationale "Customer synonym" --status confirmed --author "Owner" --workspace workspaces/main
+python atlas.py bridge --add --phrases "broken item" --kind section --target "public/warranty.md#Defective items" --author "agent" --workspace workspaces/main
+python atlas.py bridge --confirm 2 --author "Owner" --workspace workspaces/main
+python atlas.py bridge --add --phrases "2-sided enclosure" --kind table_filter --target "products:category=Shower Enclosures" --status confirmed --author "Owner" --workspace workspaces/main
+python atlas.py bridge --revoke 2 --author "Owner" --workspace workspaces/main
+python atlas.py bridge --review --workspace workspaces/main
+```
+
+Usage telemetry (`_atlas/usage.jsonl`) is **opt-in** via `[telemetry]` in `atlas.toml`
+(default `enabled = false`), bounded by `max_entries`, `max_days`, and `max_mib`, and
+deterministically scrubs emails, IBANs, tax IDs, phone numbers, long numeric IDs, and
+high-cardinality tabular key values before writing to disk. Source text is never stored.
+
+```toml
+[telemetry]
+enabled = true
+max_entries = 10000
+max_days = 90
+max_mib = 10
+flag_max_per_session = 5
+flag_max_per_hour = 20
+```
+
+Any session (including `readonly` roles, even when `usage.jsonl` is disabled) can append
+a bounded, PII-redacted flag to the strictly inert `_atlas/review_queue.jsonl` (tagged
+`trust = "untrusted_external"` for `readonly` roles, rate-limited):
+
+```sh
+python atlas.py flag "missing installation checklist" --reason missing_info --query "how to install" --role customer --workspace workspaces/main
+```
+
+Administrators aggregate signals offline and apply changes only with explicit human
+approval (`--author NAME`, refusing `"agent"` on `guides/`, `roles/`, `RULES.md`, and
+confirmed bridges; every applied change is recorded in `events`):
+
+```sh
+python atlas.py calibrate inspect --workspace workspaces/main
+python atlas.py calibrate inspect --since-update --workspace workspaces/main
+python atlas.py calibrate queue --workspace workspaces/main
+python atlas.py calibrate approve 1 3 --author "Owner" --workspace workspaces/main
+python atlas.py calibrate reject 2 --author "Owner" --workspace workspaces/main
+python atlas.py calibrate apply calibration-batch.json --author "Owner" --workspace workspaces/main
+```
+
+A portable agent skill implementing the calibration review loop is shipped at
+`examples/skills/synapse-calibrate/SKILL.md`.
+
 ## MCP
 
 `serve` reads JSON-RPC from stdin and writes to stdout. Pass `--role NAME` to bind
@@ -272,7 +331,11 @@ Tools: consult, overview, study, define_lens, record_reading, revoke_facts,
 insights, add_insight, answer_insight, guide, search, read, explore,
 table_list, table_schema, table_query, table_count,
 dependencies, status, notes, compare_precedent, review_bindings, events, annotate, link,
-revoke_note, accept_rebind, update. Results carry the same JSON as `--json`. Resources `synapse://status`, `synapse://notes` and
+revoke_note, accept_rebind, flag_for_review, bridges, add_bridge, confirm_bridge,
+revoke_bridge, calibrate_inspect, calibrate_approve, calibrate_reject, update.
+In `readonly` roles, only allowed read tools plus `flag_for_review` (inert review queue,
+`readOnlyHint: false`) are exposed; every permanent mutation tool is omitted and blocked.
+Results carry the same JSON as `--json`. Resources `synapse://status`, `synapse://notes` and
 `synapse://events` can be subscribed to. Host configuration formats differ;
 only the Python SDK client has been exercised.
 

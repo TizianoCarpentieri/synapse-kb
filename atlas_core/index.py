@@ -52,6 +52,11 @@ CREATE TABLE IF NOT EXISTS census(
 CREATE INDEX IF NOT EXISTS census_facet ON census(facet,key,value);
 CREATE INDEX IF NOT EXISTS census_source ON census(sid,facet);
 CREATE INDEX IF NOT EXISTS census_target ON census(target) WHERE target IS NOT NULL;
+CREATE TABLE IF NOT EXISTS bridges(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,uid TEXT UNIQUE NOT NULL,phrases TEXT NOT NULL,
+ target_kind TEXT NOT NULL,target_spec TEXT NOT NULL,role TEXT NOT NULL DEFAULT '*',
+ rationale TEXT NOT NULL DEFAULT '',author TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE VIRTUAL TABLE IF NOT EXISTS bridges_fts USING fts5(phrases,rationale,tokenize='unicode61 remove_diacritics 2');
 '''
 
 
@@ -401,6 +406,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
         if not meta(db, 'identity'):
             set_meta(db, 'identity', uuid.uuid4().hex)
         directory(db, '.')
+        old_source_state = {r['path']: (r['sha'], r['status']) for r in db.execute('SELECT path,sha,status FROM sources')}
         indexed = set()
         prose_changed = changed_config
         tabular_changed = False
@@ -629,8 +635,17 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
         set_meta(db, 'built', time.strftime('%Y-%m-%dT%H:%M:%S%z'))
         set_meta(db, 'edition', time.time_ns())
         set_meta(db, 'exclusions', json_text(sorted(IGNORED) + patterns))
+        new_source_state = {r['path']: (r['sha'], r['status']) for r in db.execute('SELECT path,sha,status FROM sources')}
+        added_paths = sorted(p for p in new_source_state if p not in old_source_state)
+        updated_paths = sorted(p for p in new_source_state if p in old_source_state and new_source_state[p] != old_source_state[p])
+        removed_paths = sorted(p for p in old_source_state if p not in new_source_state)
         from .events import append
-        append(db, 'index_built', {'edition': meta(db, 'edition'), **counters})
+        append(db, 'index_built', {
+            'edition': meta(db, 'edition'), **counters,
+            'added_paths': added_paths[:500],
+            'updated_paths': updated_paths[:500],
+            'removed_paths': removed_paths[:500],
+        })
         db.commit()
         counts = db.execute('SELECT count(*) n,coalesce(sum(words),0) words FROM sources').fetchone()
         tab_n = db.execute('SELECT count(*) FROM sources WHERE status="tabular"').fetchone()[0]
