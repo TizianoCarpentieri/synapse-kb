@@ -115,15 +115,17 @@ cited heading whose title is unique in the corpus (`origin: reference`).
 Selection is bounded per node. Its scores are not
 calibrated confidence values. Broad or misleading headings remain a known risk.
 
-HTML embeds escaped JSON into a self-contained offline governance and topology
+HTML embeds escaped JSON into a self-contained offline knowledge-graph and governance
 console (`viewer.html`) using safe DOM text nodes and inline SVG, with no CDN,
 fetch or external script. It provides four views: Overview & Coverage (source
-matrix, SHA-256 fingerprints, hygiene notices), Architecture & Links (deterministic
-layered prose/dependency/table diagram plus section/passage explorer), Tabular
-Catalog (SQLite schema, numeric stats, categorical profiles and inferred joins),
-and Role Security (live role-boundary switcher and blocked cross-boundary leaks).
+matrix, SHA-256 fingerprints, hygiene notices), Knowledge Graph (interactive
+1-hop/2-hop Ego-Graph Explorer, deterministic PageRank centrality, hubs, clusters
+and exception density, plus a 3-column System Architecture map), Tabular Catalog
+(SQLite schema, numeric stats, categorical profiles and inferred joins), and Role
+Security (live role-boundary switcher and blocked cross-boundary leaks).
 `export --role NAME --output DIR` writes a physically filtered bundle omitting
 hidden sources, tables, edges, notes and other roles. `graph.json` keeps the
 bounded `macro` and `micro` snapshots (with `struttura` folder/document hubs
 excluded from relationship counts) feeding the Obsidian vault, which mirrors the
-source folder tree and never overwrites user-created notes.
+source folder tree, adds linked `Tables/` schema notes when tabular datasets are
+present, and never overwrites user-created notes.

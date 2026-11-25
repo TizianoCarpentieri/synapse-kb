@@ -470,12 +470,19 @@ class Phase2RoleIsolationTests(unittest.TestCase):
         self.assertEqual([r['name'] for r in doc2['discovery']['roles']], ['customer'])
 
     def test_cto_visuals_and_physically_filtered_role_export(self):
-        # Full workspace build has governance, tables, roles with blocked edges, zero external URLs
+        # Full workspace build has governance, graph_analytics, section_graph, tables, roles with blocked edges, zero external URLs
         gjson = json.loads((self.index / 'visuals/graph.json').read_text(encoding='utf-8'))
         self.assertEqual(gjson['schema'], 'synapse-kb-graph-2')
         self.assertIsNone(gjson['active_role'])
         self.assertGreaterEqual(len(gjson['governance']['sources']), 6)
         self.assertEqual(len(gjson['tables']['items']), 3)
+        self.assertIn('graph_analytics', gjson)
+        self.assertIn('section_graph', gjson)
+        self.assertLessEqual(
+            gjson['graph_analytics']['summary']['connected_components'],
+            gjson['graph_analytics']['summary']['linked_nodes'],
+        )
+        self.assertTrue((self.index / 'visuals/obsidian/Tables/products.md').is_file())
         self.assertEqual([r['name'] for r in gjson['roles']], ['customer', 'operator'])
         cust_audit = [r for r in gjson['roles'] if r['name'] == 'customer'][0]
         self.assertGreaterEqual(cust_audit['blocked_edges_count'], 1)
@@ -490,6 +497,9 @@ class Phase2RoleIsolationTests(unittest.TestCase):
         self.assertTrue((out_dir / 'graph.json').is_file())
         self.assertTrue((out_dir / 'graph.html').is_file())
         self.assertTrue((out_dir / 'obsidian' / '00_INDEX.md').is_file())
+        self.assertTrue((out_dir / 'obsidian' / 'Tables' / 'products.md').is_file())
+        self.assertFalse((out_dir / 'obsidian' / 'Tables' / 'margins.md').exists())
+        self.assertFalse((out_dir / 'obsidian' / 'Tables' / 'suppliers.md').exists())
 
         exported_json = json.loads((out_dir / 'graph.json').read_text(encoding='utf-8'))
         self.assertEqual(exported_json['active_role']['name'], 'customer')

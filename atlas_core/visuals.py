@@ -1,7 +1,7 @@
-"""Offline governance, topology and evidence snapshots; zero remote resources."""
+"""Offline governance, graph-theory analytics, topology and evidence snapshots; zero remote resources."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 import hashlib
 from importlib.resources import files
@@ -29,8 +29,271 @@ def _safe_json_loads(raw, default):
         return default
 
 
+def _compute_graph_analytics(all_nodes: dict[str, dict], macro_edges: list[dict], total_passage_edges: int):
+    """Deterministic pure-Python graph analytics (PageRank authority, components, hubs, bridges, hotspots)."""
+    node_ids = sorted(all_nodes)
+    in_deg = defaultdict(int)
+    out_deg = defaultdict(int)
+    in_weight = defaultdict(int)
+    out_weight = defaultdict(int)
+    cross_doc_deg = defaultdict(int)
+    exception_deg = defaultdict(int)
+    neighbor_docs = defaultdict(set)
+    out_adj = defaultdict(list)
+    undir = defaultdict(set)
+    by_kind = defaultdict(int)
+    by_origin = defaultdict(int)
+    cross_doc_edges = 0
+
+    for e in macro_edges:
+        s, t = e['source'], e['target']
+        if s not in all_nodes or t not in all_nodes or s == t:
+            continue
+        w = max(1, int(e.get('count') or 1))
+        kind = e.get('kind') or 'unknown'
+        origin = e.get('origin') or 'heuristic'
+        by_kind[kind] += 1
+        by_origin[origin] += 1
+        out_deg[s] += 1
+        in_deg[t] += 1
+        out_weight[s] += w
+        in_weight[t] += w
+        out_adj[s].append((t, w))
+        undir[s].add(t)
+        undir[t].add(s)
+        sp, tp = all_nodes[s]['path'], all_nodes[t]['path']
+        if sp != tp:
+            cross_doc_edges += 1
+            cross_doc_deg[s] += 1
+            cross_doc_deg[t] += 1
+            neighbor_docs[s].add(tp)
+            neighbor_docs[t].add(sp)
+        if kind in ('eccezione_deroga', 'prerequisito_vincolo'):
+            exception_deg[s] += 1
+            exception_deg[t] += 1
+
+    linked_ids = sorted(nid for nid in node_ids if in_deg[nid] > 0 or out_deg[nid] > 0)
+    isolated_count = len(node_ids) - len(linked_ids)
+
+    # Weakly connected components (deterministic BFS)
+    comp_of = {}
+    visited = set()
+    raw_comps = []
+    for nid in linked_ids:
+        if nid in visited:
+            continue
+        q = deque([nid])
+        members = []
+        visited.add(nid)
+        while q:
+            cur = q.popleft()
+            members.append(cur)
+            for nb in sorted(undir[cur]):
+                if nb not in visited:
+                    visited.add(nb)
+                    q.append(nb)
+        raw_comps.append(members)
+
+    # Deterministic PageRank authority over linked nodes (18 iterations, d=0.85)
+    pr = {}
+    if linked_ids:
+        n_l = len(linked_ids)
+        scores = {nid: 1.0 / n_l for nid in linked_ids}
+        damping = 0.85
+        for _ in range(18):
+            dangling = sum(scores[nid] for nid in linked_ids if not out_adj[nid])
+            base = (1.0 - damping) / n_l + damping * dangling / n_l
+            nxt = {nid: base for nid in linked_ids}
+            for nid in linked_ids:
+                edges_out = out_adj[nid]
+                if not edges_out:
+                    continue
+                tot_w = sum(w for _, w in edges_out)
+                share = damping * scores[nid] / tot_w
+                for tgt, w in edges_out:
+                    nxt[tgt] += share * w
+            scores = nxt
+        max_pr = max(scores.values()) or 1.0
+        pr = {nid: round((val / max_pr) * 100.0, 1) for nid, val in scores.items()}
+
+    # Assign component IDs sorted by size desc
+    comp_edge_counts = defaultdict(int)
+    temp_comp = {}
+    for idx, members in enumerate(raw_comps):
+        for m in members:
+            temp_comp[m] = idx
+    comp_kinds = defaultdict(lambda: defaultdict(int))
+    for e in macro_edges:
+        s, t = e['source'], e['target']
+        if s in temp_comp and t in temp_comp and temp_comp[s] == temp_comp[t]:
+            cid = temp_comp[s]
+            comp_edge_counts[cid] += 1
+            comp_kinds[cid][e.get('kind') or 'unknown'] += 1
+
+    ordered_comps = sorted(
+        enumerate(raw_comps),
+        key=lambda item: (-len(item[1]), -comp_edge_counts[item[0]], min(item[1])),
+    )
+    components = []
+    for rank, (old_idx, members) in enumerate(ordered_comps, 1):
+        cid = f'C{rank}'
+        for m in members:
+            comp_of[m] = cid
+        docs = sorted({all_nodes[m]['path'] for m in members if all_nodes[m].get('type') != 'note'})
+        anchor = max(members, key=lambda m: (in_deg[m] + out_deg[m], pr.get(m, 0.0), m))
+        top_kind = max(comp_kinds[old_idx].items(), key=lambda kv: (kv[1], kv[0]))[0] if comp_kinds[old_idx] else ''
+        if rank <= 20:
+            components.append({
+                'id': cid,
+                'size': len(members),
+                'edges': comp_edge_counts[old_idx],
+                'docs': docs[:12],
+                'doc_count': len(docs),
+                'top_kind': top_kind,
+                'anchor_id': anchor,
+                'anchor_label': all_nodes[anchor]['label'],
+                'anchor_path': all_nodes[anchor]['path'],
+            })
+
+    def node_metrics(nid: str) -> dict:
+        n = all_nodes[nid]
+        return {
+            'id': nid,
+            'label': n['label'],
+            'path': n['path'],
+            'folder': n['folder'],
+            'line': n.get('line', 1),
+            'type': n.get('type', 'section'),
+            'in_deg': in_deg[nid],
+            'out_deg': out_deg[nid],
+            'degree': in_deg[nid] + out_deg[nid],
+            'in_weight': in_weight[nid],
+            'out_weight': out_weight[nid],
+            'cross_doc_deg': cross_doc_deg[nid],
+            'distinct_neighbor_docs': len(neighbor_docs[nid]),
+            'exception_deg': exception_deg[nid],
+            'centrality': pr.get(nid, 0.0),
+            'component_id': comp_of.get(nid, ''),
+            'command': n['command'],
+        }
+
+    ranked_hubs = sorted(
+        linked_ids,
+        key=lambda nid: (-in_deg[nid] - out_deg[nid], -pr.get(nid, 0.0), -exception_deg[nid], nid),
+    )
+    top_hubs = [node_metrics(nid) for nid in ranked_hubs[:30]]
+
+    ranked_exceptions = sorted(
+        (nid for nid in linked_ids if exception_deg[nid] > 0),
+        key=lambda nid: (-exception_deg[nid], -in_deg[nid] - out_deg[nid], nid),
+    )
+    exception_hotspots = [node_metrics(nid) for nid in ranked_exceptions[:20]]
+
+    ranked_bridges = sorted(
+        (nid for nid in linked_ids if len(neighbor_docs[nid]) >= 1),
+        key=lambda nid: (-len(neighbor_docs[nid]), -cross_doc_deg[nid], -pr.get(nid, 0.0), nid),
+    )
+    bridges = [node_metrics(nid) for nid in ranked_bridges[:20]]
+
+    # Per-document graph risk profile
+    doc_prof = {}
+    for nid, n in all_nodes.items():
+        if n.get('type') == 'note':
+            continue
+        p = n['path']
+        d = doc_prof.setdefault(p, {
+            'path': p, 'folder': n['folder'], 'sections': 0, 'linked_sections': 0,
+            'isolated_sections': 0, 'in_edges': 0, 'out_edges': 0, 'exceptions': 0, 'prerequisites': 0,
+        })
+        d['sections'] += 1
+        if in_deg[nid] > 0 or out_deg[nid] > 0:
+            d['linked_sections'] += 1
+        else:
+            d['isolated_sections'] += 1
+    for e in macro_edges:
+        s, t = e['source'], e['target']
+        if s not in all_nodes or t not in all_nodes or s == t:
+            continue
+        sp, tp = all_nodes[s]['path'], all_nodes[t]['path']
+        if sp in doc_prof:
+            doc_prof[sp]['out_edges'] += 1
+            if e['kind'] == 'eccezione_deroga':
+                doc_prof[sp]['exceptions'] += 1
+            elif e['kind'] == 'prerequisito_vincolo':
+                doc_prof[sp]['prerequisites'] += 1
+        if tp in doc_prof:
+            doc_prof[tp]['in_edges'] += 1
+
+    # Compact full section graph for fast 1-hop / 2-hop Ego-Graph exploration in the browser
+    # Keep top 800 linked nodes (plus up to 50 unlinked if very small corpus) and up to 1400 edges between them.
+    selected_ids = list(ranked_hubs[:800])
+    if len(selected_ids) < 60:
+        selected_set = set(selected_ids)
+        selected_ids += [nid for nid in node_ids if nid not in selected_set][:60 - len(selected_ids)]
+    selected_set = set(selected_ids)
+    sg_nodes = [node_metrics(nid) for nid in selected_ids]
+    sg_edges_raw = [
+        e for e in macro_edges
+        if e['source'] in selected_set and e['target'] in selected_set and e['source'] != e['target']
+    ]
+    sg_edges_raw.sort(
+        key=lambda e: (
+            0 if e.get('origin') == 'explicit' else 1 if e.get('origin') in ('stated', 'reference') else 2,
+            0 if e.get('kind') in ('eccezione_deroga', 'prerequisito_vincolo') else 1,
+            -int(e.get('count') or 1),
+            -float(e.get('score') or 0),
+        )
+    )
+    sg_edges = [
+        {
+            's': e['source'],
+            't': e['target'],
+            'kind': e['kind'],
+            'origin': e['origin'],
+            'count': int(e.get('count') or 1),
+            'score': e.get('score', 0),
+            'anchor': e.get('anchor', ''),
+            'cue': clean(e.get('cue', ''), 200),
+            'src_ref': e.get('src_ref', ''),
+            'dst_ref': e.get('dst_ref', ''),
+        }
+        for e in sg_edges_raw[:1400]
+    ]
+
+    total_macro_edges = sum(by_kind.values())
+    analytics = {
+        'summary': {
+            'nodes': len(node_ids),
+            'linked_nodes': len(linked_ids),
+            'isolated_nodes': isolated_count,
+            'edges': total_macro_edges,
+            'passage_edges': total_passage_edges,
+            'connected_components': len(ordered_comps),
+            'largest_component_size': len(ordered_comps[0][1]) if ordered_comps else 0,
+            'cross_doc_edges': cross_doc_edges,
+            'cross_doc_ratio': round(cross_doc_edges / total_macro_edges, 3) if total_macro_edges else 0.0,
+            'exceptions_count': by_kind.get('eccezione_deroga', 0),
+            'prerequisites_count': by_kind.get('prerequisito_vincolo', 0),
+            'by_kind': dict(sorted(by_kind.items(), key=lambda kv: (-kv[1], kv[0]))),
+            'by_origin': dict(sorted(by_origin.items(), key=lambda kv: (-kv[1], kv[0]))),
+        },
+        'top_hubs': top_hubs,
+        'exception_hotspots': exception_hotspots,
+        'bridges': bridges,
+        'components': components,
+        'doc_profiles': sorted(doc_prof.values(), key=lambda d: (-(d['exceptions'] + d['prerequisites']), -(d['in_edges'] + d['out_edges']), d['path'])),
+    }
+    section_graph = {
+        'nodes': sg_nodes,
+        'edges': sg_edges,
+        'truncated_nodes': max(0, len(linked_ids) - len(selected_set)),
+        'truncated_edges': max(0, len(sg_edges_raw) - len(sg_edges)),
+    }
+    return analytics, section_graph
+
+
 def export_graph(index: Path, role=None, output_dir: Path | None = None):
-    """Build offline graph.json, interactive CTO governance console graph.html and Obsidian vault.
+    """Build offline graph.json, interactive CTO governance & graph-theory console graph.html and Obsidian vault.
 
     When `role` is provided, every hidden source, table, join, dependency edge, note, guide,
     hygiene notice and other role definition is physically excluded from the exported bundle.
@@ -70,7 +333,7 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
             passages[row['id']] = item
             passage_count_by_sid[row['sid']] += 1
             section_set_by_sid[row['sid']].add(section_id)
-            sections.setdefault(section_id, dict(item, id=section_id, label=crumbs[0] if crumbs else src['path']))
+            sections.setdefault(section_id, dict(item, id=section_id, label=crumbs[0] if crumbs else src['path'], type='section'))
 
         rows = [dict(r) for r in db.execute(
             'SELECT src,dst,kind,anchor,cue,score,origin,relation,NULL note_id FROM dependencies '
@@ -95,14 +358,12 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
         raw_notices_map = _safe_json_loads(meta(db, 'candidate_notices'), {})
         source_refs = {sid: reference(db, sid, 'd') for sid in sources}
 
-        # Exact SHA-256 duplicates within visible sources.
         by_sha = defaultdict(list)
         for s in sources.values():
             if s.get('sha'):
                 by_sha[s['sha']].append(s['path'])
         duplicates = [{'sha256': sha[:16], 'paths': sorted(paths)} for sha, paths in sorted(by_sha.items()) if len(paths) > 1]
 
-    # Filter hygiene metadata strictly by visible paths when role is active.
     visible_paths = {s['path'] for s in sources.values()}
     twins = [
         {
@@ -198,7 +459,8 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
         if src['section'] != dst['section']:
             key = (src['section'], dst['section'], row['kind'])
             if key not in macro:
-                macro[key] = dict(edge, source=src['section'], target=dst['section'])
+                macro[key] = dict(edge, source=src['section'], target=dst['section'],
+                                  src_ref=src['id'], dst_ref=dst['id'])
             else:
                 macro[key]['count'] += 1
         if src['path'] != dst['path']:
@@ -225,12 +487,12 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
                     entry['sample_dst_ref'] = dst['id']
                 if row['origin'] == 'explicit':
                     entry['origin'] = 'explicit'
-                elif row['origin'] == 'stated' and entry['origin'] == 'heuristic':
-                    entry['origin'] = 'stated'
+                elif row['origin'] in ('stated', 'reference') and entry['origin'] == 'heuristic':
+                    entry['origin'] = row['origin']
 
     doc_links = sorted(
         doc_edge_agg.values(),
-        key=lambda e: (0 if e['origin'] == 'explicit' else 1 if e['origin'] == 'stated' else 2, -e['count'], -e['top_score']),
+        key=lambda e: (0 if e['origin'] == 'explicit' else 1 if e['origin'] in ('stated', 'reference') else 2, -e['count'], -e['top_score']),
     )[:400]
 
     note_nodes = {}
@@ -245,6 +507,7 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
             source=src['id'], target='note-' + str(note['id']), kind='appunto_condiviso',
             cue=clean(note['body'], 220), anchor=row['anchor'], score=row['score'],
             origin=note['status'] + ' / ' + row['kind'], count=1,
+            src_ref=src['id'], dst_ref='note-' + str(note['id']),
         )
         edges.insert(0, edge)
         key = (src['section'], edge['target'], edge['kind'])
@@ -255,7 +518,7 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
         nid = 'note-' + str(note['id'])
         note_nodes[nid] = dict(
             id=nid, label=note['title'], path='appunti_condivisi.md', line=1,
-            folder='Notes', command='python atlas.py notes ' + str(note['id']),
+            folder='Notes', type='note', command='python atlas.py notes ' + str(note['id']),
             status=note['status'], author=note['author'],
         )
         note_summaries.append({
@@ -266,11 +529,14 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
             'command': 'python atlas.py notes ' + str(note['id']),
         })
 
-    # Guides (role-filtered when role is active).
+    # Real graph-theory metrics & navigable section graph
+    all_macro_nodes = {**sections, **note_nodes}
+    macro_edge_list = list(macro.values())
+    graph_analytics, section_graph = _compute_graph_analytics(all_macro_nodes, macro_edge_list, len(edges))
+
     guides_list = guides.listing(index, role=role)
     guide_scopes = {g['scope'] for g in guides_list}
 
-    # Governance source matrix and folder rollups.
     gov_sources = []
     folder_agg = {}
     status_counts = defaultdict(int)
@@ -328,7 +594,6 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
         f['outgoing'] += out_by_path.get(p, 0)
         f['incoming'] += inc_by_path.get(p, 0)
 
-    # Role security audit matrix (ONLY when full workspace view; physically omitted for role exports).
     roles_audit = []
     if role is None:
         for rinfo in roles_mod.list_roles(index):
@@ -358,7 +623,6 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 
     def with_structure(selected):
-        """Folder and document hubs for the shown nodes, so the tree a reader knows is visible."""
         hubs, links_ = {}, []
         for node in selected:
             if node['id'].startswith('note-'):
@@ -431,12 +695,14 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
             'guides': guides_list,
             'notes': note_summaries,
         },
+        graph_analytics=graph_analytics,
+        section_graph=section_graph,
         tables={'items': table_items, 'joins': table_joins},
         roles=roles_audit,
-        macro=bounded(list(sections.values()) + list(note_nodes.values()), list(macro.values()), 320, 650),
+        macro=bounded(list(sections.values()) + list(note_nodes.values()), macro_edge_list, 320, 650),
         micro=bounded(list(passages.values()) + list(note_nodes.values()), edges, 450, 950),
         notice='Snapshot and selected candidates, not verified dependencies. Run graph after changes. '
-               'Scores are not probabilities. Folder and document links show where a text is stored, nothing more.',
+               'Scores and centrality rank graph structure, not factual probability. Folder and document links show storage only.',
     )
 
     out = Path(output_dir) if output_dir is not None else (index / 'visuals')
@@ -444,7 +710,6 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
     encoded = json.dumps(payload, ensure_ascii=False, indent=2)
     (out / 'graph.json').write_text(encoded + '\n', encoding='utf-8')
     template = files('atlas_core').joinpath('viewer.html').read_text(encoding='utf-8')
-    # Prevent document text from terminating the script element.
     compact = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
     safe_json = compact.replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
     (out / 'graph.html').write_text(template.replace('/*__ATLAS_DATA__*/', safe_json), encoding='utf-8')
@@ -471,7 +736,7 @@ def _tag(parts):
 
 
 def export_vault(vault, payload):
-    """Obsidian vault mirroring the source folders: readable names, folder tags, document hubs."""
+    """Obsidian vault mirroring the source folders, plus tabular schema notes when tables exist."""
     vault.mkdir(exist_ok=True)
     manifest = vault / '.generated.json'
     previous = set(json.loads(manifest.read_text(encoding='utf-8'))) if manifest.exists() else set()
@@ -485,13 +750,11 @@ def export_vault(vault, payload):
         if node['type'] == 'note':
             folder, name = ['Notes'], _file_name(f"Note {node['id'][5:]} — {node['label']}")
         elif node['type'] == 'document':
-            # Not the bare file name: a note called report.md.md breaks wikilinks.
             name = _file_name(source.stem + (f' ({source.suffix[1:]})' if source.suffix else ''))
         else:
             title = node['label'] if node['label'] != node['path'] else 'text'
             name = _file_name(f'{source.stem} — {title}')
         relative = '/'.join(folder + [name])
-        # Never take a name already used here, or one a person created in the vault.
         if relative.casefold() in taken or ((vault / (relative + '.md')).exists() and relative + '.md' not in previous):
             relative += ' ' + node['id'][-6:]
         taken.add(relative.casefold())
@@ -527,6 +790,54 @@ def export_vault(vault, payload):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text('\n'.join(lines) + '\n', encoding='utf-8')
         generated.append(names[node['id']] + '.md')
+
+    # Add linked schema notes for structured SQLite tables when present (zero impact on prose-only vaults).
+    table_items = (payload.get('tables') or {}).get('items') or []
+    table_joins = (payload.get('tables') or {}).get('joins') or []
+    table_note_paths = {}
+    if table_items:
+        for t in table_items:
+            rel = 'Tables/' + _file_name(t['name'])
+            if rel.casefold() in taken or ((vault / (rel + '.md')).exists() and rel + '.md' not in previous):
+                rel += ' table'
+            taken.add(rel.casefold())
+            table_note_paths[t['name']] = rel
+        for t in table_items:
+            rel = table_note_paths[t['name']]
+            t_joins = [j for j in table_joins if j['left_table'] == t['name'] or j['right_table'] == t['name']]
+            lines = [
+                '---',
+                'source: ' + json.dumps(t['source_path'], ensure_ascii=False),
+                'kind: table',
+                f'rows: {t["rows"]}',
+                f'cols: {t["cols"]}',
+                'tags: ["Tables"]',
+                '---',
+                f'# Table: {t["name"]}',
+                '',
+                f'Source: `{t["source_path"]}` · **{t["rows"]:,}** rows · **{t["cols"]}** columns'
+                + (f' · PK: `{", ".join(t["keys"])}`' if t['keys'] else ''),
+                '',
+                f'`{t["commands"]["schema"]}`',
+                f'`{t["commands"]["query"]}`',
+                '',
+                '## Columns',
+                '',
+            ]
+            for c in t.get('columns', []):
+                dist = f'>{c["distinct"]}' if not c.get('distinct_exact', True) else str(c['distinct'])
+                lines.append(f'- `{c["name"]}` ({c["type"]}) — distinct {dist}, nulls {c["nulls"]}')
+            if t_joins:
+                lines += ['', '## Candidate Joins', '']
+                for j in t_joins:
+                    other = j['right_table'] if j['left_table'] == t['name'] else j['left_table']
+                    other_link = f'[[{table_note_paths[other]}|{other}]]' if other in table_note_paths else other
+                    lines.append(f'- {other_link} via `{j["left_table"]}.{j["left_col"]} = {j["right_table"]}.{j["right_col"]}` ({j["cardinality"]}, overlap {int(round(j["overlap"] * 100))}%)')
+            target = safe_child(vault, rel + '.md')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+            generated.append(rel + '.md')
+
     root = vault.resolve()
     for name in previous - set(generated):
         target = safe_child(vault, name)
@@ -539,17 +850,22 @@ def export_vault(vault, payload):
     folders = sorted({n['folder'] for n in nodes})
     index_lines = ['# Synapse KB graph snapshot', '', payload['notice'], '',
                    f"Showing {len([n for n in nodes if n['type'] in ('section', 'note')])}/{data['total_nodes']} sections and notes, "
-                   f"{len(relations)}/{data['total_edges']} relationships.", '']
+                   f"{len(relations)}/{data['total_edges']} relationships"
+                   + (f', {len(table_items)} SQLite tables.' if table_items else '.'), '']
     for folder in folders:
         index_lines += ['## ' + folder, ''] + ['- ' + link(n['id']) for n in nodes if n['folder'] == folder and n['type'] in ('document', 'note')] + ['']
+    if table_items:
+        index_lines += ['## Tables', ''] + [
+            f'- [[{table_note_paths[t["name"]]}|{t["name"]}]] ({t["rows"]:,} rows)' for t in table_items
+        ] + ['']
     (vault / '00_INDEX.md').write_text('\n'.join(index_lines), encoding='utf-8')
-    # Colour Obsidian's own graph by source folder, unless the person already configured it.
     settings = vault / '.obsidian' / 'graph.json'
     if not settings.exists():
         settings.parent.mkdir(exist_ok=True)
-        groups = [{'query': 'path:"' + (_file_name(folder) if folder != 'Notes' else 'Notes') + '"',
+        color_folders = [f for f in folders if f != 'Root'] + (['Tables'] if table_items else [])
+        groups = [{'query': 'path:"' + (_file_name(folder) if folder not in ('Notes', 'Tables') else folder) + '"',
                    'color': {'a': 1, 'rgb': int(PALETTE[i % len(PALETTE)][1:], 16)}}
-                  for i, folder in enumerate(f for f in folders if f != 'Root')]
+                  for i, folder in enumerate(color_folders)]
         settings.write_text(json.dumps({'colorGroups': groups, 'showTags': False}, indent=2), encoding='utf-8')
     manifest.write_text(json.dumps(generated), encoding='utf-8')
     return {'html': str(vault.parent / 'graph.html'), 'obsidian': str(vault),
