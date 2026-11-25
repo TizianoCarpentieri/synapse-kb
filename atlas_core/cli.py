@@ -36,12 +36,14 @@ def parser():
                'dipendenze': ['dependencies'], 'appunti': ['notes'], 'grafo': ['graph'],
                'eventi': ['events'], 'servi': ['serve'], 'consulta': ['consult'], 'guida': ['guide'],
                'panorama': ['overview'], 'studia': ['study'], 'sintesi': ['insight'], 'precedente': ['precedent'],
-               'tabella': ['table']}
+               'tabella': ['table'], 'ruolo': ['role']}
     for name, names in aliases.items():
         c = sub.add_parser(name, aliases=names)
         c.set_defaults(command=name)
         c.add_argument('--workspace', type=Path, help='Configured workspace; defaults to the current directory.')
         c.add_argument('--indice', '--index', type=Path)
+        c.add_argument('--role', '--ruolo', dest='role', metavar='NAME',
+                       help='Consultation role from WORKSPACE/roles/NAME.toml (enforces visibility and permission).')
         c.add_argument('--json', action='store_true')
         if name in ('prepara', 'aggiorna'):
             if name == 'prepara':
@@ -83,6 +85,7 @@ def parser():
                                help='Read the whole section that contains the passage.')
         elif name == 'esporta':
             c.add_argument('--limit', type=int, default=200)
+            c.add_argument('--output', type=Path, help='Export role-filtered HTML/JSON/Obsidian bundle to DIR.')
         elif name in ('annota', 'collega'):
             if name == 'annota':
                 c.add_argument('testo')
@@ -116,6 +119,7 @@ def parser():
             c.add_argument('--verify', '--verifica', action='store_true', help='Recompute the hash chain.')
         elif name == 'grafo':
             c.add_argument('--rebuild', action='store_true')
+            c.add_argument('--output', type=Path, help='Export role-filtered visuals snapshot to DIR.')
         elif name == 'panorama':
             c.add_argument('voci', nargs='*', metavar='FACET [KEY [VALUE]]',
                            help='Nothing: the map of the whole collection. A facet (fields/campi, links/collegamenti, '
@@ -194,6 +198,22 @@ def parser():
             c.add_argument('--limit', type=int)
             c.add_argument('--offset', type=int, default=0)
             c.add_argument('--max-chars', type=int, default=8000)
+        elif name == 'ruolo':
+            c.add_argument('azione', nargs='?', default='list',
+                           choices=('list', 'elenco', 'init', 'crea', 'preview', 'anteprima'),
+                           help='list/elenco, init/crea, or preview/anteprima.')
+            c.add_argument('nome', nargs='?', help='Role name.')
+            c.add_argument('--preset', choices=('external', 'team', 'admin'), default='external')
+            c.add_argument('--permission', choices=('readonly', 'admin'))
+            c.add_argument('--description')
+            c.add_argument('--include', action='append', default=[])
+            c.add_argument('--exclude', action='append', default=[])
+            c.add_argument('--exclude-table', dest='exclude_tables', action='append', default=[])
+            c.add_argument('--allow-guide', dest='allow_guides', action='append', default=[])
+            c.add_argument('--voice', default='')
+            c.add_argument('--rules-file', type=Path)
+            c.add_argument('--author', default='owner')
+            c.add_argument('--force', action='store_true')
     return p
 
 
@@ -261,6 +281,11 @@ def run(args):
             index = args.indice.resolve() if args.indice else work / '_atlas'
         if index == source or source.is_relative_to(index):
             raise AtlasError('The index must not contain or replace the source folder.')
+        if getattr(args, 'role', None):
+            from . import roles
+            r = roles.load_role(index, args.role)
+            if r is not None and r.is_readonly:
+                raise AtlasError('Operation not permitted for readonly role: ' + r.name)
         with operation_lock(index):
             return update(source, index, args.profilo or config.get('profile', DEFAULT_PROFILE),
                           words=args.parole, fanout=args.rami, excludes=config.get('excludes', []) + args.escludi,
@@ -272,7 +297,7 @@ def run(args):
         raise AtlasError('Index missing. Run init or update; from the repository pass --workspace workspaces/main.')
     if args.command == 'servi':
         from .mcp_server import serve
-        return serve(index, args.workspace)
+        return serve(index, args.workspace, role_name=getattr(args, 'role', None))
     return dispatch(args, index)
 
 
@@ -281,7 +306,10 @@ def _given(a, *names):
 
 
 def mutates(a):
-    return (a.command in ('annota', 'collega', 'grafo', 'esporta') or
+    return (a.command in ('prepara', 'aggiorna', 'annota', 'collega') or
+            (a.command == 'grafo' and (getattr(a, 'rebuild', False) or getattr(a, 'output', None) is None)) or
+            (a.command == 'esporta' and getattr(a, 'output', None) is None) or
+            (a.command == 'ruolo' and getattr(a, 'azione', '') in ('init', 'crea')) or
             (a.command == 'precedente' and _given(a, 'record', 'confirm_reuse')) or
             (a.command == 'studia' and _given(a, 'define', 'define_json', 'record', 'record_json', 'revoke', 'confirm', 'alias')) or
             (a.command == 'sintesi' and _given(a, 'add', 'add_json', 'react', 'revoke')) or
@@ -291,25 +319,50 @@ def mutates(a):
 
 def dispatch(args, index):
     """Readers run on a database snapshot; only mutations queue behind the writer lock."""
+    from . import roles
+    role = roles.load_role(index, getattr(args, 'role', None))
+    if role is not None and role.is_readonly and mutates(args):
+        raise AtlasError('Operation not permitted for readonly role: ' + role.name)
     if not mutates(args):
-        return query(args, index)
+        return query(args, index, role=role)
     with operation_lock(index, wait=15):
-        return query(args, index)
+        return query(args, index, role=role)
 
 
-def query(a, index):
+def query(a, index, role=None):
     if hasattr(a, 'related_limit') and not 0 <= a.related_limit <= 50:
         raise AtlasError('--related-limit must be between 0 and 50.')
+    if a.command == 'ruolo':
+        from . import roles
+        action = a.azione
+        if role is not None and role.is_readonly:
+            raise AtlasError('Operation not permitted for readonly role: ' + role.name)
+        if action in ('list', 'elenco'):
+            items = roles.list_roles(index)
+            return items if a.json else roles.format_roles_list(items)
+        if not a.nome:
+            raise AtlasError(f'role {action} requires a role name.')
+        if action in ('init', 'crea'):
+            rules_text = a.rules_file.read_text(encoding='utf-8-sig') if a.rules_file else None
+            return roles.init_role(
+                index, a.nome, preset=a.preset, permission=a.permission, description=a.description,
+                include=a.include, exclude=a.exclude, exclude_tables=a.exclude_tables,
+                allow_guides=a.allow_guides, voice=a.voice, rules_text=rules_text,
+                author=a.author, force=a.force,
+            )
+        if action in ('preview', 'anteprima'):
+            data = roles.preview_role(index, a.nome)
+            return data if a.json else roles.format_preview(data)
     if a.command == 'tabella':
         from . import tables
         action = a.azione
         if action in ('list', 'elenco'):
-            data = tables.list_tables(index)
+            data = tables.list_tables(index, allowed_paths=role)
             return data if a.json else tables.format_list(data)
         if not a.nome:
             raise AtlasError(f'table {action} requires a table name. Run `table list` first.')
         if action == 'schema':
-            data = tables.table_schema(index, a.nome)
+            data = tables.table_schema(index, a.nome, allowed_paths=role)
             return data if a.json else tables.format_schema(data)
         if action in ('query', 'cerca'):
             data = tables.query_table(
@@ -317,6 +370,7 @@ def query(a, index):
                 min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
                 group_by=a.group_by, sort=a.sort,
                 limit=a.limit if a.limit is not None else 20, offset=a.offset, max_chars=a.max_chars,
+                allowed_paths=role,
             )
             return data if a.json else tables.format_query(data)
         if action in ('count', 'conta'):
@@ -324,23 +378,24 @@ def query(a, index):
                 index, a.nome, text=a.testo, where=a.where, exact=a.exact,
                 min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
                 by=a.by, stats=a.stats, limit=a.limit if a.limit is not None else 50,
+                allowed_paths=role,
             )
             return data if a.json else tables.format_count(data)
     from . import events, guides, memory, overview
     from .consult import consult
     from .view import explore, export, find, localize, read, report
     from .visuals import export_graph
-    guided = lambda paths: guides.chain(index, paths) if not a.no_guide else None
+    guided = lambda paths: guides.chain(index, paths, role=role) if not a.no_guide else None
     if a.command == 'panorama':
         if len(a.voci) > 3:
             raise AtlasError('overview takes at most FACET KEY VALUE.')
         scope = localize(index, [a.ambito])[0]
         if not a.voci:
-            return overview.summary(index, scope, a.max_chars, a.json)
+            return overview.summary(index, scope, a.max_chars, a.json, role=role)
         data = overview.inventory(index, *a.voci, scope=scope, limit=a.limit, offset=a.offset, orphans=a.orfani,
                                   broken=a.rotti, to=localize(index, [a.verso])[0] if a.verso else None,
                                   source=localize(index, [a.da])[0] if a.da else None, metadata=a.metadati,
-                                  every=a.tutti, by=a.per, timeline=a.tempo)
+                                  every=a.tutti, by=a.per, timeline=a.tempo, role=role)
         return data if a.json else overview.render(data, a.max_chars)
     if a.command == 'precedente':
         from . import precedents
@@ -352,72 +407,75 @@ def query(a, index):
                                    author=a.author, kind='precedente')
         if a.id is None or a.collega:
             raise AtlasError('Use precedent ID --case FILE.json.')
-        return precedents.compare(index, a.id, json.loads(_payload(a.case, a.case_json)), a.confirm_reuse)
+        return precedents.compare(index, a.id, json.loads(_payload(a.case, a.case_json)), a.confirm_reuse, role=role)
     if a.command == 'studia':
-        return study_command(a, index)
+        return study_command(a, index, role=role)
     if a.command == 'sintesi':
-        return insight_command(a, index)
+        return insight_command(a, index, role=role)
     if a.command == 'consulta':
         return consult(index, a.richiesta, localize(index, [a.ambito])[0], a.limit, a.max_chars,
-                       a.related_limit, not a.no_graph, not a.no_guide, a.json)
+                       a.related_limit, not a.no_graph, not a.no_guide, a.json, role=role)
     if a.command == 'esplora':
         a.riferimento = localize(index, [a.riferimento])[0]
         if not a.richiesta:
-            data = explore(index, a.riferimento, a.max_chars, a.offset, a.json)
-            guidance = guided([guides.scope_of(index, a.riferimento)])
+            data = explore(index, a.riferimento, a.max_chars, a.offset, a.json, role=role)
+            guidance = guided([guides.scope_of(index, a.riferimento, role=role)])
             if a.json:
                 return data | {'guidance': guidance}
             return (guides.format_chain(guidance) if guidance else '') + data
         a.command, a.ambito, a.limit = 'cerca', a.riferimento, 6
         a.tutti, a.edizione = False, None
-        return query(a, index)
+        return query(a, index, role=role)
     if a.command == 'cerca':
         a.ambito = localize(index, [a.ambito])[0]
-        data = find(index, a.richiesta, a.ambito, a.limit, a.max_chars, True, a.tutti, a.offset, a.edizione)
+        data = find(index, a.richiesta, a.ambito, a.limit, a.max_chars, True, a.tutti, a.offset, a.edizione, role=role)
         refs = [r['ref'] for r in data['risultati']]
-        relations = memory.related(index, refs, a.related_limit) if refs and not a.no_graph else None
-        guidance = guided([r['fonte'] for r in data['risultati']] + [guides.scope_of(index, a.ambito)])
+        relations = memory.related(index, refs, a.related_limit, role=role) if refs and not a.no_graph else None
+        guidance = guided([r['fonte'] for r in data['risultati']] + [guides.scope_of(index, a.ambito, role=role)])
         if a.json:
             data['related'], data['guidance'] = relations, guidance
             return data
-        text = find(index, a.richiesta, a.ambito, a.limit, a.max_chars, False, a.tutti, a.offset, a.edizione)
+        text = find(index, a.richiesta, a.ambito, a.limit, a.max_chars, False, a.tutti, a.offset, a.edizione, role=role)
         return (guides.format_chain(guidance) if guidance else '') + (memory.format_related(relations) if relations else '') + text
     if a.command == 'leggi':
         a.riferimenti = localize(index, a.riferimenti)
-        data = read(index, a.riferimenti, a.max_chars, a.offset, a.verifica, True, a.vicini, a.sezione)
+        data = read(index, a.riferimenti, a.max_chars, a.offset, a.verifica, True, a.vicini, a.sezione, role=role)
         guidance = guided([r['fonte'] for r in data])
         if a.json:
             given = set()
             for record in data:
                 is_tab = str(record.get('ref', '')).startswith('table:')
-                record['related'] = (memory.related(index, [record['ref']], a.related_limit)
+                record['related'] = (memory.related(index, [record['ref']], a.related_limit, role=role)
                                      if (not a.no_graph and not is_tab and record.get('status') != 'skipped_twin') else None)
                 # Each guide once per response, on the first record it applies to.
-                own = guides.chain(index, [record['fonte']]) if guidance else None
+                own = guides.chain(index, [record['fonte']], role=role) if guidance else None
                 if own:
                     own['items'] = [g for g in own['items'] if g['scope'] not in given]
                     given.update(g['scope'] for g in own['items'])
                 record['guidance'] = own
             return data
-        text = read(index, a.riferimenti, a.max_chars, a.offset, a.verifica, False, a.vicini, a.sezione)
+        text = read(index, a.riferimenti, a.max_chars, a.offset, a.verifica, False, a.vicini, a.sezione, role=role)
         refs = [r['ref'] for r in data if not str(r.get('ref', '')).startswith('table:') and r.get('status') != 'skipped_twin']
-        relations = memory.related(index, refs, a.related_limit) if refs and not a.no_graph else None
+        relations = memory.related(index, refs, a.related_limit, role=role) if refs and not a.no_graph else None
         return (guides.format_chain(guidance) if guidance else '') + (memory.format_related(relations) if relations else '') + text
     if a.command == 'guida':
         if a.list_all:
-            return guides.listing(index)
+            return guides.listing(index, role=role)
         if a.set_text is not None or a.set_file is not None or a.remove:
             if sum((a.set_text is not None, a.set_file is not None, a.remove)) != 1:
                 raise AtlasError('Use one of --set, --set-file or --remove.')
             text = '' if a.remove else a.set_text if a.set_text is not None else a.set_file.read_text(encoding='utf-8-sig')
             return guides.save(index, localize(index, [a.ambito])[0], text, a.author)
-        data = guides.show(index, localize(index, [a.ambito])[0])
+        data = guides.show(index, localize(index, [a.ambito])[0], role=role)
         return data if a.json else guides.format_chain(data) or 'No guidance for this scope or the folders above it.'
     if a.command == 'stato':
-        result = report(index)
-        result['notes'] = [{k: n[k] for k in ('id', 'status', 'active', 'stale_bindings', 'rebind_proposals', 'linked_passages')} for n in memory.notes(index)]
-        result['last_event'] = events.read(index, 0, 1)['last_seq']
-        result['guides'] = guides.listing(index)
+        result = report(index, role=role)
+        result['notes'] = [{k: n[k] for k in ('id', 'status', 'active', 'stale_bindings', 'rebind_proposals', 'linked_passages')}
+                           for n in memory.notes(index, role=role)]
+        result['last_event'] = events.read(index, 0, 1)['last_seq'] if (role is None or role.allows_events) else None
+        result['guides'] = guides.listing(index, role=role)
+        if role is not None:
+            result['role'] = role.name
         if a.json:
             return result
         not_ext = sum(s['status'] not in ACCOUNTED_STATES for s in result['fonti'])
@@ -435,6 +493,11 @@ def query(a, index):
                 f"Coverage: {index / 'copertura.md'}\nNotes: {len(result['notes'])}; "
                 f"with bindings to review: {sum(bool(n['stale_bindings']) for n in result['notes'])} (notes --review).")
     if a.command == 'esporta':
+        if a.output is not None:
+            out_dir = a.output.resolve()
+            if out_dir == index.resolve() or out_dir.is_relative_to(index.resolve()):
+                raise AtlasError('--output must point outside the index directory (_atlas).')
+            return export_graph(index, role=role, output_dir=out_dir)
         return export(index, a.limit)
     if a.command in ('annota', 'collega'):
         result = memory.add_note(index, a.testo if a.command == 'annota' else a.nota,
@@ -450,7 +513,7 @@ def query(a, index):
     if a.command == 'dipendenze':
         if not 1 <= a.limit <= 1000:
             raise AtlasError('--limit must be 1–1000.')
-        result = memory.related(index, localize(index, a.riferimenti), a.limit)
+        result = memory.related(index, localize(index, a.riferimenti), a.limit, role=role)
         return result if a.json else memory.format_related(result) or 'No recorded links. This does not prove independence.'
     if a.command == 'appunti':
         if sum(x is not None for x in (a.revoke, a.rebind, a.import_file)) > 1:
@@ -468,9 +531,11 @@ def query(a, index):
                 result['visualization_warning'] = 'Memory change saved; graph export failed: ' + str(exc)
             return result
         if a.review:
-            return memory.review(index)
-        return memory.notes(index, a.id)
+            return memory.review(index, role=role)
+        return memory.notes(index, a.id, role=role)
     if a.command == 'eventi':
+        if role is not None and not role.allows_events:
+            raise AtlasError('Not found: events')
         if a.verify:
             return events.verify(index)
         if not 1 <= a.limit <= 1000 or a.since < 0:
@@ -481,7 +546,10 @@ def query(a, index):
             from .graph import build_dependencies
             build_dependencies(index)
             memory.backup(index)
-        return export_graph(index)
+        out_dir = a.output.resolve() if a.output is not None else None
+        if out_dir is not None and (out_dir == index.resolve() or out_dir.is_relative_to(index.resolve())):
+            raise AtlasError('--output must point outside the index directory (_atlas).')
+        return export_graph(index, role=role, output_dir=out_dir)
     raise AtlasError('Unknown command.')
 
 
@@ -492,16 +560,18 @@ def _payload(file, inline):
     return sys.stdin.read() if str(file) == '-' else Path(file).read_text(encoding='utf-8-sig')
 
 
-def study_command(a, index):
+def study_command(a, index, role=None):
     from . import readings
     from .view import localize
+    if role is not None and role.exposure.get('readings', False) is False:
+        raise AtlasError('Not found: study')
     if sum((_given(a, 'define', 'define_json'), _given(a, 'record', 'record_json'), _given(a, 'revoke'),
             _given(a, 'confirm'), _given(a, 'alias'), a.show)) > 1:
         raise AtlasError('Use one of --define, --record, --revoke, --confirm, --alias or --show.')
     if a.lente is None:
         if mutates(a) or a.show:
             raise AtlasError('Name the lens: study LENS …')
-        found = readings.lenses(index)
+        found = readings.lenses(index, role=role)
         return found if a.json else readings.render_lenses(found)
     if _given(a, 'define', 'define_json'):
         return readings.define(index, a.lente, _payload(a.define, a.define_json), a.author if a.author != 'agent' else 'owner')
@@ -519,13 +589,15 @@ def study_command(a, index):
         other, subject = a.alias.split('=', 1)
         return readings.alias(index, a.lente, a.kind, other, subject, a.author)
     if a.show:
-        data = readings.show(index, a.lente)
+        data = readings.show(index, a.lente, role=role)
         return data if a.json else json.dumps(data, ensure_ascii=False, indent=2)
-    return readings.study(index, a.lente, a.max_chars, localize(index, [a.ambito])[0], a.json)
+    return readings.study(index, a.lente, a.max_chars, localize(index, [a.ambito])[0], a.json, role=role)
 
 
-def insight_command(a, index):
+def insight_command(a, index, role=None):
     from . import readings
+    if role is not None and role.exposure.get('readings', False) is False:
+        raise AtlasError('Not found: insight')
     if sum((_given(a, 'add', 'add_json'), a.react is not None, a.revoke is not None)) > 1:
         raise AtlasError('Use one of --add, --react or --revoke.')
     if _given(a, 'add', 'add_json'):
@@ -537,7 +609,7 @@ def insight_command(a, index):
         return readings.react(index, a.id, a.verdict, a.react, a.author)
     if a.revoke is not None:
         return readings.revoke_insight(index, a.revoke, a.author)
-    found = readings.insights(index, a.id, a.lens)
+    found = readings.insights(index, a.id, a.lens, role=role)
     return found if a.json else readings.render_insights(found, a.max_chars)
 
 

@@ -32,13 +32,15 @@ def validate(data):
     return data
 
 
-def compare(index, ident, case, confirmer=None):
+def compare(index, ident, case, confirmer=None, role=None):
+    if role is not None and role.is_readonly and confirmer is not None:
+        raise AtlasError('Operation not permitted for readonly role: ' + role.name)
     if not isinstance(case, dict) or set(case) != {'case_id', 'dimensions'} or not isinstance(case['case_id'], str) or not case['case_id'].strip():
         raise AtlasError('The current case needs case_id and dimensions.')
     current = dimensions(case['dimensions'])
-    found = memory.notes(index, ident)
+    found = memory.notes(index, ident, role=role)
     if not found:
-        raise AtlasError('Note not found: ' + str(ident))
+        raise AtlasError('Not found: ' + str(ident) if role else 'Note not found: ' + str(ident))
     note = found[0]
     if note['kind'] != 'precedente':
         raise AtlasError('This note is not a precedent.')

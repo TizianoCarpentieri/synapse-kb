@@ -316,38 +316,55 @@ def _combined(scope, lens):
                     'params': [*scope['params'], *inside_params, *outside_params]}
 
 
-def show(index, name):
+def show(index, name, role=None):
+    if role is not None and role.exposure.get('readings', False) is False:
+        raise AtlasError('Not found: ' + str(name))
     with connect(index) as db:
         lens = _lens(db, name)
-        scope = above.scope_of(db, 'root')
+        scope = above.scope_of(db, 'root', role=role)
         return {'name': name, 'definition': _definition(lens), 'sha256': lens['sha'], 'author': lens['author'],
                 'updated_at': lens['updated_at'], 'reading': _reading(db, lens, scope)}
 
 
-def _lens_summary(db, lens, scope):
+def _lens_summary(db, lens, scope, role=None):
     definition = _definition(lens)
-    facts = db.execute("SELECT count(*) n,count(DISTINCT kind||char(31)||subject) s FROM facts WHERE lens=? AND status<>'revoked'",
-                       (lens['name'],)).fetchone()
-    insight_states = {r['status']: r['n'] for r in db.execute(
-        "SELECT status,count(*) n FROM insights WHERE lens=? AND status<>'revoked' GROUP BY status", (lens['name'],))}
+    if role is not None and role.exposure.get('readings') == 'visible_only':
+        rows = db.execute("SELECT uid,kind,subject,anchors FROM facts WHERE lens=? AND status<>'revoked'", (lens['name'],)).fetchall()
+        vis = [r for r in rows if role.allows_reading_fact(r['anchors'])]
+        facts_n = len(vis)
+        subj_n = len({(r['kind'], r['subject']) for r in vis})
+        all_anchors = {r['uid']: r['anchors'] for r in db.execute('SELECT uid,anchors FROM facts WHERE lens=?', (lens['name'],))}
+        insight_states = {}
+        for ir in db.execute("SELECT status,supports,contradicts FROM insights WHERE lens=? AND status<>'revoked'", (lens['name'],)):
+            cited = json.loads(ir['supports']) + json.loads(ir['contradicts'])
+            if all(role.allows_reading_fact(all_anchors.get(uid, '[]')) for uid in cited):
+                insight_states[ir['status']] = insight_states.get(ir['status'], 0) + 1
+    else:
+        facts = db.execute("SELECT count(*) n,count(DISTINCT kind||char(31)||subject) s FROM facts WHERE lens=? AND status<>'revoked'",
+                           (lens['name'],)).fetchone()
+        facts_n, subj_n = facts['n'], facts['s']
+        insight_states = {r['status']: r['n'] for r in db.execute(
+            "SELECT status,count(*) n FROM insights WHERE lens=? AND status<>'revoked' GROUP BY status", (lens['name'],))}
     return {'name': lens['name'], 'purpose': definition['purpose'], 'kinds': sorted(definition['kinds']),
             'scope': definition.get('scope', []), 'reading': _reading(db, lens, scope),
-            'facts': facts['n'], 'subjects': facts['s'], 'insights': insight_states}
+            'facts': facts_n, 'subjects': subj_n, 'insights': insight_states}
 
 
-def lenses(index):
+def lenses(index, role=None):
+    if role is not None and role.exposure.get('readings', False) is False:
+        return []
     with connect(index) as db:
         if not exists(db):
             return []
-        scope = above.scope_of(db, 'root')
-        return [_lens_summary(db, lens, scope) for lens in db.execute('SELECT * FROM lenses ORDER BY name').fetchall()]
+        scope = above.scope_of(db, 'root', role=role)
+        return [_lens_summary(db, lens, scope, role=role) for lens in db.execute('SELECT * FROM lenses ORDER BY name').fetchall()]
 
 
-def overview(db, index, scope):
+def overview(db, index, scope, role=None):
     """The readings block of the collection map."""
-    if not exists(db):
+    if not exists(db) or (role is not None and role.exposure.get('readings', False) is False):
         return {'lenses': []}
-    return {'lenses': [_lens_summary(db, lens, scope) for lens in db.execute('SELECT * FROM lenses ORDER BY name').fetchall()]}
+    return {'lenses': [_lens_summary(db, lens, scope, role=role) for lens in db.execute('SELECT * FROM lenses ORDER BY name').fetchall()]}
 
 
 def render_overview(data):
@@ -402,14 +419,16 @@ def _kind_lines(definition):
     return lines
 
 
-def study(index, name, budget=12000, scope='root', as_json=False):
+def study(index, name, budget=12000, scope='root', as_json=False, role=None):
     """The next passages to read under a lens, in order, with what to extract and how to record it."""
+    if role is not None and role.exposure.get('readings', False) is False:
+        raise AtlasError('Not found: ' + str(name))
     if not 1500 <= budget <= 400000:
         raise AtlasError('study: --max-chars 1500–400000.')
     with connect(index) as db:
         lens = _lens(db, name)
         definition = _definition(lens)
-        scope = above.scope_of(db, scope)
+        scope = above.scope_of(db, scope, role=role)
         inside, inside_params, outside, outside_params = _lens_where(definition)
         where, params = _passage_where(scope)
         order = '(d.value IS NULL),d.value,s.path,n.start' if definition.get('order') == 'time' else 's.path,n.start'
@@ -431,11 +450,19 @@ def study(index, name, budget=12000, scope='root', as_json=False):
             used += len(text) + 160
         reading = _reading(db, lens, scope)
         aliases, known = _aliases(db, name), {}
-        for row in db.execute("SELECT kind,subject,count(*) n FROM facts WHERE lens=? AND status<>'revoked' AND subject<>'' "
-                              'GROUP BY kind,subject ORDER BY n DESC,subject', (name,)):
-            subject = aliases.get((row['kind'], row['subject']), row['subject'])
-            bucket = known.setdefault(row['kind'], {})
-            bucket[subject] = bucket.get(subject, 0) + row['n']
+        if role is not None and role.exposure.get('readings') == 'visible_only':
+            for row in db.execute("SELECT kind,subject,anchors FROM facts WHERE lens=? AND status<>'revoked' AND subject<>''", (name,)):
+                if not role.allows_reading_fact(row['anchors']):
+                    continue
+                subject = aliases.get((row['kind'], row['subject']), row['subject'])
+                bucket = known.setdefault(row['kind'], {})
+                bucket[subject] = bucket.get(subject, 0) + 1
+        else:
+            for row in db.execute("SELECT kind,subject,count(*) n FROM facts WHERE lens=? AND status<>'revoked' AND subject<>'' "
+                                  'GROUP BY kind,subject ORDER BY n DESC,subject', (name,)):
+                subject = aliases.get((row['kind'], row['subject']), row['subject'])
+                bucket = known.setdefault(row['kind'], {})
+                bucket[subject] = bucket.get(subject, 0) + row['n']
         known = {kind: [{'subject': s, 'facts': n} for s, n in sorted(found.items(), key=lambda item: (-item[1], item[0]))[:40]]
                  for kind, found in known.items()}
         data = {'lens': name, 'purpose': definition['purpose'], 'kinds': definition['kinds'],
@@ -757,12 +784,17 @@ class _Evidence:
                 'quote': words.decode('utf-8', errors='replace'), 'node': node['id']}
 
 
-def _facts(db, index, name, evidence=None):
+def _facts(db, index, name, evidence=None, role=None):
     """Every fact of a lens that is not revoked, with the state of its evidence and its place in time."""
+    if role is not None and role.exposure.get('readings', False) is False:
+        return []
     evidence = evidence or _Evidence(db, index)
     aliases, result = _aliases(db, name), []
     for row in db.execute("SELECT * FROM facts WHERE lens=? AND status<>'revoked' ORDER BY id", (name,)).fetchall():
-        anchors = [evidence.locate(a) for a in json.loads(row['anchors'])]
+        raw_anchors = json.loads(row['anchors'])
+        if role is not None and not role.allows_reading_fact(raw_anchors):
+            continue
+        anchors = [evidence.locate(a) for a in raw_anchors]
         verified = [a for a in anchors if a['state'] in VERIFIED]
         if row['time']:
             time = {'value': row['time'], 'from': 'reader'}
@@ -794,15 +826,17 @@ def _span(facts):
     return (min(starts), max(ends)) if starts else (None, None)
 
 
-def inventory(index, name, kind=None, subject=None, scope='root', limit=100, offset=0, by=None, timeline=False, every=False):
+def inventory(index, name, kind=None, subject=None, scope='root', limit=100, offset=0, by=None, timeline=False, every=False, role=None):
     """Counts over the facts of a lens, with how much of the scope was read and how sound the evidence is."""
+    if role is not None and role.exposure.get('readings', False) is False:
+        raise AtlasError('Not found: ' + name)
     if not 1 <= limit <= 1000 or offset < 0:
         raise AtlasError('--limit must be 1–1000 and --offset non-negative.')
     with connect(index) as db:
         lens = _lens(db, name)
         definition = _definition(lens)
-        scope = above.scope_of(db, scope)
-        facts = _facts(db, index, name)
+        scope = above.scope_of(db, scope, role=role)
+        facts = _facts(db, index, name, role=role)
         sound = [f for f in facts if f['verified']]
         data = {'lens': name, 'facet': name, 'kind': kind, 'subject': subject, 'scope': scope['label'],
                 'lens_scope': {'scope': definition.get('scope') or [], 'exclude': definition.get('exclude') or []}, 'method': METHOD,
@@ -936,9 +970,9 @@ def render_inventory(data, budget=6000):
     return text + '\n'
 
 
-def hints(db, index, scope, terms):
+def hints(db, index, scope, terms, role=None):
     """Counts from readings for a question about the whole: lens, kind, subject or attribute value named in it."""
-    if not exists(db) or not terms:
+    if not exists(db) or not terms or (role is not None and role.exposure.get('readings', False) is False):
         return []
     found, stems = [], {stem_prefix(t) for t in terms} | set(terms)
     for lens in db.execute('SELECT * FROM lenses ORDER BY name').fetchall():
@@ -957,7 +991,7 @@ def hints(db, index, scope, terms):
                                                                     for s in definition['kinds'].values()
                                                                     for other in s.get('attributes', {}).values()) == 1):
                         continue
-                    facts = facts if facts is not None else [f for f in _facts(db, index, lens['name']) if f['verified']]
+                    facts = facts if facts is not None else [f for f in _facts(db, index, lens['name'], role=role) if f['verified']]
                     reading = reading or _reading(db, lens, scope)
                     by_subject = {}
                     for fact in facts:
@@ -1042,26 +1076,39 @@ def add_insight(index, payload, author='agent'):
             'warning': 'A proposed reading. Show it to the person it concerns with its evidence; only they confirm or contest it.'}
 
 
-def insights(index, ident=None, lens=None, include_revoked=False):
+def insights(index, ident=None, lens=None, include_revoked=False, role=None):
     """Insights with the state of their evidence and of the reading now."""
+    if role is not None and role.exposure.get('readings', False) is False:
+        if ident is not None:
+            raise AtlasError('Not found: ' + str(ident))
+        return []
     with connect(index) as db:
         if not exists(db):
             if ident is not None:
-                raise AtlasError('Insight not found: ' + str(ident))
+                raise AtlasError(('Not found: ' if role is not None else 'Insight not found: ') + str(ident))
             return []
         rows = db.execute('SELECT * FROM insights' + (' WHERE id=?' if ident is not None else '') + ' ORDER BY id',
                           (ident,) if ident is not None else ()).fetchall()
         if ident is not None and not rows:
-            raise AtlasError('Insight not found: ' + str(ident))
-        result, cache, scope = [], {}, above.scope_of(db, 'root')
+            raise AtlasError(('Not found: ' if role is not None else 'Insight not found: ') + str(ident))
+        result, cache, raw_cache, scope = [], {}, {}, above.scope_of(db, 'root', role=role)
         evidence = _Evidence(db, index)
         for row in rows:
             if (row['status'] == 'revoked' and ident is None and not include_revoked) or (lens and row['lens'] != lens):
                 continue
             if row['lens'] not in cache:
                 known = db.execute('SELECT * FROM lenses WHERE name=?', (row['lens'],)).fetchone()
-                cache[row['lens']] = ({f['uid']: f for f in _facts(db, index, row['lens'], evidence)},
+                cache[row['lens']] = ({f['uid']: f for f in _facts(db, index, row['lens'], evidence, role=role)},
                                       _reading(db, known, scope) if known else None)
+                if role is not None and role.exposure.get('readings') == 'visible_only':
+                    raw_cache[row['lens']] = {
+                        r['uid']: r['anchors'] for r in db.execute('SELECT uid,anchors FROM facts WHERE lens=?', (row['lens'],))
+                    }
+            if role is not None and role.exposure.get('readings') == 'visible_only':
+                raw_anchors = raw_cache[row['lens']]
+                cited = json.loads(row['supports']) + json.loads(row['contradicts'])
+                if any(not role.allows_reading_fact(raw_anchors.get(uid, '[]')) for uid in cited):
+                    continue
             facts, reading = cache[row['lens']]
             gone = lambda uid: {'id': None, 'uid': uid, 'statement': '[fact revoked or removed]', 'verified': False, 'anchors': [],
                                 'kind': '', 'subject': '', 'attributes': {}, 'time': {'value': '', 'from': None}}
@@ -1082,6 +1129,8 @@ def insights(index, ident=None, lens=None, include_revoked=False):
                            'reading_then': then, 'reading_now': reading, 'health': health,
                            'reactions': [dict(r) for r in db.execute(
                                'SELECT verdict,text,author,created_at FROM reactions WHERE insight_id=? ORDER BY id', (row['id'],))]})
+        if ident is not None and not result:
+            raise AtlasError('Not found: ' + str(ident))
         return result
 
 

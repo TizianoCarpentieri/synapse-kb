@@ -1125,9 +1125,11 @@ def detect_joins(index: Path) -> int:
 
 # --- Visibility helper (ready for Phase 2 roles) -----------------------------
 
-def _allowed(source_path: str, allowed_paths) -> bool:
+def _allowed(source_path: str, allowed_paths, table_name: str = '') -> bool:
     if allowed_paths is None:
         return True
+    if hasattr(allowed_paths, 'allows_table'):
+        return bool(allowed_paths.allows_table(table_name, source_path))
     if callable(allowed_paths):
         return bool(allowed_paths(source_path))
     return source_path in allowed_paths
@@ -1137,8 +1139,8 @@ def _get_table(tdb, name: str, allowed_paths=None) -> dict:
     row = tdb.execute('SELECT * FROM tables_catalog WHERE name=?', (name,)).fetchone()
     if row is None:
         row = tdb.execute('SELECT * FROM tables_catalog WHERE lower(name)=?', (name.lower(),)).fetchone()
-    if row is None or not _allowed(row['source_path'], allowed_paths):
-        raise AtlasError('Table not found: ' + name)
+    if row is None or not _allowed(row['source_path'], allowed_paths, row['name']):
+        raise AtlasError('Not found: ' + name)
     return dict(row)
 
 
@@ -1170,7 +1172,7 @@ def list_tables(index: Path, allowed_paths=None) -> dict:
         return {'tables': [], 'joins': [], 'count': 0}
     with connect_tables(index) as tdb:
         rows = [dict(r) for r in tdb.execute('SELECT * FROM tables_catalog ORDER BY name')
-                if _allowed(r['source_path'], allowed_paths)]
+                if _allowed(r['source_path'], allowed_paths, r['name'])]
         visible = {r['name'] for r in rows}
         items = []
         for r in rows:
@@ -1199,7 +1201,7 @@ def table_schema(index: Path, name: str, allowed_paths=None) -> dict:
         meta_row = _get_table(tdb, name, allowed_paths)
         cols = _table_columns(tdb, meta_row['name'])
         visible = {r['name'] for r in tdb.execute('SELECT name, source_path FROM tables_catalog')
-                   if _allowed(r['source_path'], allowed_paths)}
+                   if _allowed(r['source_path'], allowed_paths, r['name'])}
         joins = [dict(j) for j in tdb.execute('SELECT * FROM table_joins WHERE left_table=? ORDER BY right_table, left_col',
                                               (meta_row['name'],)) if j['right_table'] in visible]
         col_out = []
@@ -1861,7 +1863,7 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
     with connect_tables(index) as tdb:
         tables = [dict(r) for r in tdb.execute('SELECT * FROM tables_catalog ORDER BY row_count ASC')]
         for tm in tables:
-            if not _allowed(tm['source_path'], allowed_paths):
+            if not _allowed(tm['source_path'], allowed_paths, tm['name']):
                 continue
             if scope_prefix and not (tm['source_path'] == scope_prefix or tm['source_path'].startswith(scope_prefix.rstrip('/') + '/')):
                 continue
@@ -1965,7 +1967,7 @@ def overview_tables(index: Path, scope_prefix: str = '', allowed_paths=None) -> 
     out = []
     with connect_tables(index) as tdb:
         rows = [dict(r) for r in tdb.execute('SELECT * FROM tables_catalog ORDER BY source_path, name')
-                if _allowed(r['source_path'], allowed_paths)]
+                if _allowed(r['source_path'], allowed_paths, r['name'])]
         visible = {r['name'] for r in rows}
         for r in rows:
             if scope_prefix and not (r['source_path'] == scope_prefix or r['source_path'].startswith(scope_prefix.rstrip('/') + '/')):
@@ -2000,14 +2002,15 @@ def overview_tables(index: Path, scope_prefix: str = '', allowed_paths=None) -> 
     return out
 
 
-def preview_source(index: Path, source_path: str, budget: int = 8000, as_json: bool = False):
+def preview_source(index: Path, source_path: str, budget: int = 8000, as_json: bool = False, allowed_paths=None):
     """Bounded schema + sample rows preview when `read` is called on a tabular source."""
     if not has_tables(index):
         raise AtlasError('Tabular index missing for: ' + source_path + '. Run update.')
     with connect_tables(index) as tdb:
-        rows = [dict(r) for r in tdb.execute('SELECT * FROM tables_catalog WHERE source_path=? ORDER BY name', (source_path,))]
+        rows = [dict(r) for r in tdb.execute('SELECT * FROM tables_catalog WHERE source_path=? ORDER BY name', (source_path,))
+                if _allowed(r['source_path'], allowed_paths, r['name'])]
         if not rows:
-            raise AtlasError('No tables recorded for tabular source: ' + source_path)
+            raise AtlasError('Not found: ' + source_path)
         records = []
         text_parts = []
         for tm in rows:

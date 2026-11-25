@@ -57,11 +57,11 @@ def _load(base, scope):
             'text': text[:MAX_CHARS], 'truncated': len(text) > MAX_CHARS}
 
 
-def scope_of(index, selector):
+def scope_of(index, selector, role=None):
     """Collection path of whatever a reference, path or 'root' selects."""
     from .view import resolve
     with connect(index) as db:
-        node = resolve(db, selector)
+        node = resolve(db, selector, role=role)
         if node['sid'] is not None:
             return db.execute('SELECT path FROM sources WHERE id=?', (node['sid'],)).fetchone()[0]
         while node is not None:
@@ -72,14 +72,22 @@ def scope_of(index, selector):
     return ''
 
 
-def chain(index, paths, budget=4000):
+def chain(index, paths, budget=4000, role=None):
     """Guides applying to the given collection paths, root first, each once.
 
     `budget` bounds the characters returned; guides that do not fit are listed
-    without text so the reader knows to ask for them.
+    without text so the reader knows to ask for them. When `role` is active,
+    workspace guides are filtered by `role.allows_guide` and the role's own
+    guidance block (voice + rules_file) is prepended.
     """
     base = folder(index)
     result = {'items': [], 'omitted': []}
+    used = 0
+    if role is not None:
+        rguide = role.guidance_item()
+        if rguide:
+            result['items'].append(rguide)
+            used += len(rguide['text'])
     if base is None or not base.is_dir():
         return result
     scopes = []
@@ -89,8 +97,9 @@ def chain(index, paths, budget=4000):
             scope = '/'.join(parts[:depth])
             if scope not in scopes:
                 scopes.append(scope)
-    used = 0
     for scope in sorted(scopes, key=lambda s: (s.count('/') + bool(s), s)):
+        if role is not None and not role.allows_guide(scope or 'root'):
+            continue
         guide = _load(base, scope)
         if not guide:
             continue
@@ -115,12 +124,12 @@ def format_chain(data):
     return '\n'.join(lines) + '\n\n'
 
 
-def show(index, scope='root'):
+def show(index, scope='root', role=None):
     """The guides from the root down to one scope."""
-    return chain(index, [normalize(scope)], budget=10 ** 9)
+    return chain(index, [normalize(scope)], budget=10 ** 9, role=role)
 
 
-def listing(index):
+def listing(index, role=None):
     base = folder(index)
     if base is None or not base.is_dir():
         return []
@@ -129,6 +138,8 @@ def listing(index):
         for path in sorted(base.rglob(NAME)):
             scope = path.parent.relative_to(base).as_posix()
             scope = '' if scope == '.' else scope
+            if role is not None and not role.allows_guide(scope or 'root'):
+                continue
             guide = _load(base, scope)
             if guide:
                 result.append({'scope': guide['scope'], 'sha256': guide['sha256'], 'chars': len(guide['text']),

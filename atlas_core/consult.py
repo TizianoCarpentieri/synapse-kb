@@ -23,19 +23,19 @@ def _window(db, node):
     return (after[0] if after else node['end']) - (before[0] if before else node['start'])
 
 
-def consult(index, query, scope='root', limit=3, budget=9000, related_limit=8, graph=True, guide=True, as_json=False):
+def consult(index, query, scope='root', limit=3, budget=9000, related_limit=8, graph=True, guide=True, as_json=False, role=None):
     if not 1 <= limit <= 8 or not 2000 <= budget <= 200000:
         raise AtlasError('consult: --limit 1–8 and --max-chars 2000–200000.')
-    found = find(index, query, scope, max(12, limit * 4), 100000, True)
+    found = find(index, query, scope, max(12, limit * 4), 100000, True, role=role)
     # "How many", "which ones", "all those that": no passage holds the answer, a count over the whole does.
-    above = overview.hints(index, query, scope)
+    above = overview.hints(index, query, scope, role=role)
     # Each text gets room for at least one whole passage; a small budget reads fewer texts.
     limit = max(1, min(limit, budget // 2200))
     share = max(2200, budget // limit)
     chosen, others, covered = [], [], []
     with connect(index) as db:
         for hit in found['risultati']:
-            node = resolve(db, hit['ref'])
+            node = resolve(db, hit['ref'], role=role)
             if any(sid == node['sid'] and a <= node['start'] < b for sid, a, b in covered):
                 continue  # already inside a section that will be read
             if len(chosen) >= limit:
@@ -55,16 +55,16 @@ def consult(index, query, scope='root', limit=3, budget=9000, related_limit=8, g
                 covered.append((node['sid'], node['start'], node['end']))
     records, texts = [], []
     for target, mode, neighbours in chosen:
-        record = read(index, [target], share, 0, False, True, neighbours)[0]
+        record = read(index, [target], share, 0, False, True, neighbours, role=role)[0]
         record['read_as'] = mode
         records.append(record)
-        texts.append(read(index, [target], share, 0, False, False, neighbours))
+        texts.append(read(index, [target], share, 0, False, False, neighbours, role=role))
     refs = [r['ref'] for r in records]
-    related = memory.related(index, refs, related_limit) if graph and refs else None
-    scope_path = guides.scope_of(index, scope)
+    related = memory.related(index, refs, related_limit, role=role) if graph and refs else None
+    scope_path = guides.scope_of(index, scope, role=role)
     paths = [r['fonte'] for r in records] + [scope_path]
-    guidance = guides.chain(index, paths) if guide else None
-    tabular = tables.probe(index, query, scope_prefix=scope_path, limit=3)
+    guidance = guides.chain(index, paths, role=role) if guide else None
+    tabular = tables.probe(index, query, scope_prefix=scope_path, limit=3, allowed_paths=role)
     outside = found.get('outside_filter')
     if as_json:
         return {'query': query, 'mode': found['modalita'], 'terms': found['termini'], 'guidance': guidance,

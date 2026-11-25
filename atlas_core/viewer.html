@@ -1,107 +1,1595 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark"><title>Synapse KB · Evidence graph</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Synapse KB · Governance &amp; Evidence Console</title>
 <style>
-*{box-sizing:border-box}html,body{height:100%}body{margin:0;display:flex;flex-direction:column;background:#0b1120;color:#e2e8f0;font:14px system-ui,sans-serif}header{padding:16px 22px;border-bottom:1px solid #263349;background:#101a2c}h1{margin:0 0 4px;font-size:21px;letter-spacing:-.5px}h1 span{color:#67e8c7}p{line-height:1.55;color:#aab8ce;margin:6px 0}.controls{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;align-items:center}button,select,input[type=search]{background:#17243a;color:#e2e8f0;border:1px solid #34445f;border-radius:7px;padding:8px 10px;font:inherit}button{cursor:pointer}button:hover{border-color:#67e8c7}input[type=search]{flex:1;min-width:180px}main{flex:1;min-height:360px;display:grid;grid-template-columns:minmax(0,1fr) 340px}#stage{position:relative;min-width:0;min-height:0;overflow:hidden;background:radial-gradient(ellipse at center,#152137,#0b1120)}canvas{position:absolute;inset:0;touch-action:none;cursor:grab}canvas:focus-visible{outline:2px solid #67e8c7;outline-offset:-2px}aside{padding:20px;overflow:auto;border-left:1px solid #263349}aside h2{font-size:18px;overflow-wrap:anywhere;margin-top:0}aside h3{font-size:13px;color:#aab8ce;margin:18px 0 6px;text-transform:uppercase;letter-spacing:.04em}pre{white-space:pre-wrap;word-break:break-word;color:#67e8c7;background:#101a2c;padding:12px;border-radius:7px}.card{margin:10px 0;padding:12px;border:1px solid #34445f;border-radius:8px;cursor:pointer}.card:hover,.card:focus-visible{border-color:#67e8c7}.tag{color:#67e8c7;font-size:12px}.card p{font-size:13px}#counts{font-size:12px;color:#aab8ce;margin-top:10px}#empty{position:absolute;padding:30px;pointer-events:none;z-index:1}#legend{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid #34445f;border-radius:999px;font-size:12px;cursor:pointer;background:#17243a;color:#e2e8f0}.chip i{width:10px;height:10px;border-radius:50%;display:inline-block}.chip.on{border-color:#e2e8f0}label.check{display:inline-flex;align-items:center;gap:6px}.item{display:block;width:100%;text-align:left;margin:4px 0;padding:6px 10px;font-size:13px;overflow-wrap:anywhere}@media(max-width:760px){main{grid-template-columns:1fr;grid-template-rows:55vh auto}aside{border-left:0;border-top:1px solid #263349}}
-</style></head><body>
-<header><h1>Synapse <span>KB</span> <small> / evidence graph</small></h1><p>Explore source relationships. Every automatic edge is a candidate to verify.</p>
-<div class="controls"><select id="mode" aria-label="Graph level"><option value="macro">Sections</option><option value="micro">Passages &amp; notes</option></select><select id="kind" aria-label="Relationship type"><option value="all">All relationships</option></select><select id="folder" aria-label="Source folder"><option value="all">All folders</option></select><input id="search" type="search" aria-label="Search graph" placeholder="Search title, path, anchor or cue…"><label class="check"><input id="structure" type="checkbox" checked> Folders &amp; documents</label><label class="check"><input id="linked" type="checkbox"> Only linked</label><button id="reset">Fit view</button></div><div id="legend" aria-label="Source folders"></div><div id="counts"></div></header>
-<main><div id="stage"><div id="empty"></div><canvas id="canvas" tabindex="0" aria-label="Evidence graph. Arrow keys pan, plus and minus zoom. The side panel lists the same nodes as buttons."></canvas></div><aside id="inspector"></aside></main>
+:root{
+  --bg:#f8fafc;--surface:#ffffff;--surface-2:#f1f5f9;--surface-3:#e2e8f0;
+  --border:#e2e8f0;--border-strong:#cbd5e1;
+  --ink:#0f172a;--ink-2:#334155;--ink-3:#64748b;
+  --accent:#4f46e5;--accent-bg:#eef2ff;--accent-border:#c7d2fe;
+  --teal:#0d9488;--teal-bg:#f0fdfa;--teal-border:#99f6e4;
+  --emerald:#059669;--emerald-bg:#ecfdf5;--emerald-border:#a7f3d0;
+  --amber:#d97706;--amber-bg:#fffbeb;--amber-border:#fde68a;
+  --rose:#e11d48;--rose-bg:#fff1f2;--rose-border:#fecdd3;
+  --violet:#7c3aed;--violet-bg:#f5f3ff;--violet-border:#ddd6fe;
+  --shadow:0 1px 2px rgba(15,23,42,.05);
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
+}
+[data-theme="dark"]{
+  --bg:#0d1117;--surface:#161b22;--surface-2:#1c232d;--surface-3:#26303d;
+  --border:#2d3748;--border-strong:#425066;
+  --ink:#e6edf3;--ink-2:#b6c2cf;--ink-3:#8b949e;
+  --accent:#818cf8;--accent-bg:rgba(99,102,241,.14);--accent-border:rgba(129,140,248,.35);
+  --teal:#2dd4bf;--teal-bg:rgba(20,184,166,.13);--teal-border:rgba(45,212,191,.32);
+  --emerald:#34d399;--emerald-bg:rgba(16,185,129,.13);--emerald-border:rgba(52,211,153,.32);
+  --amber:#fbbf24;--amber-bg:rgba(245,158,11,.13);--amber-border:rgba(251,191,36,.32);
+  --rose:#fb7185;--rose-bg:rgba(244,63,94,.14);--rose-border:rgba(251,113,133,.35);
+  --violet:#a78bfa;--violet-bg:rgba(139,92,246,.14);--violet-border:rgba(167,139,250,.32);
+  --shadow:0 1px 3px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;padding:0}
+body{background:var(--bg);color:var(--ink);font:13.5px/1.45 var(--sans);display:flex;flex-direction:column;overflow:hidden}
+button,select,input{font:inherit;color:inherit}
+.mono{font-family:var(--mono);font-size:12px}
+.num{font-variant-numeric:tabular-nums}
+.muted{color:var(--ink-3)}
+.sec{color:var(--ink-2)}
+
+/* Topbar */
+header.topbar{height:54px;flex:0 0 54px;display:flex;align-items:center;gap:14px;padding:0 18px;background:var(--surface);border-bottom:1px solid var(--border);z-index:20}
+.brand{display:flex;align-items:center;gap:9px;font-weight:650;font-size:14.5px;letter-spacing:-.02em;white-space:nowrap}
+.brand svg{width:20px;height:20px;flex:0 0 20px}
+.ws-pill{font-size:12px;font-weight:500;padding:2px 8px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:var(--ink-2);max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.spacer{flex:1}
+.role-bar{display:flex;align-items:center;gap:8px}
+.role-label{font-size:11.5px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--ink-3)}
+select.control,input.control,button.btn{height:32px;padding:0 10px;border-radius:7px;border:1px solid var(--border-strong);background:var(--surface);color:var(--ink);font-size:12.5px}
+select.control:focus,input.control:focus,button.btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+input.control{width:230px;background:var(--surface-2);border-color:var(--border)}
+input.control:focus{background:var(--surface)}
+button.btn{cursor:pointer;display:inline-flex;align-items:center;gap:6px;font-weight:500;white-space:nowrap}
+button.btn:hover{background:var(--surface-2)}
+button.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.btn.primary:hover{filter:brightness(1.06)}
+button.btn.sm{height:26px;padding:0 8px;font-size:12px;border-radius:6px}
+.role-select{min-width:210px;font-weight:500}
+.role-select.active-role{border-color:var(--rose);background:var(--rose-bg);color:var(--rose)}
+
+/* Shell */
+.shell{flex:1;min-height:0;display:grid;grid-template-columns:216px minmax(0,1fr) 348px}
+.shell.no-inspector{grid-template-columns:216px minmax(0,1fr) 0}
+
+/* Left Nav */
+nav.sidebar{background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;padding:12px 10px;overflow-y:auto}
+.nav-group{font-size:10.5px;font-weight:650;text-transform:uppercase;letter-spacing:.06em;color:var(--ink-3);padding:8px 10px 4px}
+.nav-btn{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;margin:2px 0;border:1px solid transparent;border-radius:7px;background:transparent;cursor:pointer;text-align:left;font-weight:500;color:var(--ink-2)}
+.nav-btn:hover{background:var(--surface-2);color:var(--ink)}
+.nav-btn.active{background:var(--accent-bg);border-color:var(--accent-border);color:var(--accent);font-weight:600}
+.nav-btn .count{font-size:11.5px;padding:1px 6px;border-radius:999px;background:var(--surface-2);color:var(--ink-3);font-variant-numeric:tabular-nums}
+.nav-btn.active .count{background:var(--surface);color:var(--accent)}
+.nav-footer{margin-top:auto;padding:10px;border-top:1px solid var(--border);font-size:11.5px;color:var(--ink-3);display:flex;flex-direction:column;gap:4px}
+.nav-footer .kv{display:flex;justify-content:space-between;gap:8px}
+.nav-footer strong{color:var(--ink-2);font-weight:600}
+
+/* Main Content */
+main.workspace{min-width:0;min-height:0;overflow-y:auto;padding:18px 22px 28px;display:flex;flex-direction:column;gap:16px}
+.view-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.view-head h1{margin:0;font-size:18px;font-weight:650;letter-spacing:-.02em}
+.view-head p{margin:3px 0 0;font-size:12.5px;color:var(--ink-3)}
+.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+/* Badges & Pills */
+.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:999px;font-size:11.5px;font-weight:600;border:1px solid var(--border);background:var(--surface-2);color:var(--ink-2);white-space:nowrap}
+.badge.ok,.badge.visible{background:var(--emerald-bg);border-color:var(--emerald-border);color:var(--emerald)}
+.badge.tabular{background:var(--teal-bg);border-color:var(--teal-border);color:var(--teal)}
+.badge.accent{background:var(--accent-bg);border-color:var(--accent-border);color:var(--accent)}
+.badge.warn{background:var(--amber-bg);border-color:var(--amber-border);color:var(--amber)}
+.badge.danger,.badge.blocked{background:var(--rose-bg);border-color:var(--rose-border);color:var(--rose)}
+.badge.violet{background:var(--violet-bg);border-color:var(--violet-border);color:var(--violet)}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block;flex:0 0 7px}
+
+/* KPI Strip */
+.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:12px}
+.kpi{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:13px 15px;box-shadow:var(--shadow)}
+.kpi .k-label{font-size:11.5px;font-weight:600;color:var(--ink-3);text-transform:uppercase;letter-spacing:.04em}
+.kpi .k-val{font-size:23px;font-weight:700;letter-spacing:-.03em;margin:4px 0 2px;font-variant-numeric:tabular-nums}
+.kpi .k-sub{font-size:12px;color:var(--ink-3);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+
+/* Cards & Panels */
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow);overflow:hidden}
+.panel-head{padding:11px 15px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:var(--surface)}
+.panel-head h2{margin:0;font-size:13.5px;font-weight:650}
+.panel-body{padding:14px 15px}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{padding:4px 9px;border-radius:999px;border:1px solid var(--border);background:var(--surface);font-size:12px;cursor:pointer;color:var(--ink-2);display:inline-flex;align-items:center;gap:5px}
+.chip:hover{border-color:var(--border-strong);background:var(--surface-2)}
+.chip.on{border-color:var(--accent);background:var(--accent-bg);color:var(--accent);font-weight:600}
+
+/* Tables */
+.table-wrap{overflow-x:auto}
+table.data{width:100%;border-collapse:collapse;font-size:12.5px}
+table.data th{text-align:left;font-size:11px;font-weight:650;text-transform:uppercase;letter-spacing:.04em;color:var(--ink-3);padding:9px 12px;border-bottom:1px solid var(--border);background:var(--surface-2);white-space:nowrap}
+table.data td{padding:8.5px 12px;border-bottom:1px solid var(--border);vertical-align:middle}
+table.data tbody tr{cursor:pointer;transition:background .1s}
+table.data tbody tr:hover{background:var(--surface-2)}
+table.data tbody tr.selected{background:var(--accent-bg)}
+table.data tbody tr.segregated{opacity:.66}
+table.data tbody tr.segregated td:first-child{text-decoration:line-through;text-decoration-color:var(--rose)}
+.path-cell{font-weight:500;word-break:break-word;max-width:340px}
+.sub-cell{font-size:11.5px;color:var(--ink-3)}
+.right{text-align:right}
+
+/* Segmented controls */
+.seg{display:inline-flex;padding:2px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);gap:2px}
+.seg button{border:0;background:transparent;padding:5px 10px;border-radius:6px;font-size:12px;font-weight:550;color:var(--ink-2);cursor:pointer}
+.seg button.active{background:var(--surface);color:var(--ink);box-shadow:var(--shadow)}
+
+/* Architecture SVG Canvas */
+.topo-wrap{position:relative;height:560px;background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow:hidden;box-shadow:var(--shadow)}
+.topo-stage{width:100%;height:100%;overflow:hidden;cursor:grab;background-image:radial-gradient(var(--border) 1px,transparent 1px);background-size:20px 20px}
+.topo-stage.dragging{cursor:grabbing}
+.topo-stage svg{display:block;width:100%;height:100%}
+.topo-hud{position:absolute;top:10px;right:12px;display:flex;gap:6px;z-index:5}
+.topo-legend{position:absolute;bottom:10px;left:12px;right:12px;display:flex;gap:12px;flex-wrap:wrap;align-items:center;padding:7px 11px;border-radius:8px;background:var(--surface);border:1px solid var(--border);font-size:11.5px;color:var(--ink-2);box-shadow:var(--shadow);pointer-events:none}
+.topo-legend span{display:inline-flex;align-items:center;gap:5px}
+.topo-node{cursor:pointer}
+.topo-node rect.card-bg{transition:stroke .12s,fill .12s}
+.topo-node:hover rect.card-bg{stroke:var(--accent);stroke-width:1.6}
+.topo-node.selected rect.card-bg{stroke:var(--accent);stroke-width:2}
+.topo-edge{cursor:pointer;fill:none;transition:opacity .12s,stroke-width .12s}
+.topo-edge:hover{stroke-width:3 !important;opacity:1 !important}
+
+/* Micro bars for categorical profiling */
+.bar-list{display:flex;flex-direction:column;gap:4px;min-width:180px}
+.bar-row{display:grid;grid-template-columns:minmax(72px,118px) 1fr 44px;align-items:center;gap:6px;font-size:11.5px}
+.bar-lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
+.bar-track{height:6px;border-radius:3px;background:var(--surface-2);overflow:hidden}
+.bar-fill{height:100%;border-radius:3px;background:var(--teal)}
+
+/* Callout / Grid */
+.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px}
+.callout{padding:12px 14px;border-radius:9px;border:1px solid var(--border);background:var(--surface-2);font-size:12.5px;color:var(--ink-2);display:flex;gap:10px;align-items:flex-start}
+.callout.warn{background:var(--amber-bg);border-color:var(--amber-border);color:var(--ink)}
+.callout.danger{background:var(--rose-bg);border-color:var(--rose-border);color:var(--ink)}
+.callout.ok{background:var(--emerald-bg);border-color:var(--emerald-border);color:var(--ink)}
+.callout.accent{background:var(--accent-bg);border-color:var(--accent-border);color:var(--ink)}
+
+/* Tabular selector cards */
+.tab-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
+.tab-card{text-align:left;padding:12px 13px;border-radius:9px;border:1px solid var(--border);background:var(--surface);cursor:pointer;display:flex;flex-direction:column;gap:5px;box-shadow:var(--shadow)}
+.tab-card:hover{border-color:var(--teal)}
+.tab-card.active{border-color:var(--teal);background:var(--teal-bg)}
+.tab-card.segregated{opacity:.65;border-style:dashed;border-color:var(--rose)}
+
+/* Right Inspector */
+aside.inspector{background:var(--surface);border-left:1px solid var(--border);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.shell.no-inspector aside.inspector{display:none}
+.insp-head{padding:13px 16px;border-bottom:1px solid var(--border);display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.insp-head h2{margin:0;font-size:14.5px;font-weight:650;word-break:break-word;line-height:1.3}
+.insp-body{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:14px}
+.insp-sec h3{margin:0 0 7px;font-size:11px;font-weight:650;text-transform:uppercase;letter-spacing:.05em;color:var(--ink-3)}
+.kv-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.kv-box{padding:8px 10px;border-radius:7px;background:var(--surface-2);border:1px solid var(--border)}
+.kv-box .k{font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--ink-3);font-weight:600}
+.kv-box .v{font-size:13px;font-weight:600;margin-top:2px;word-break:break-all}
+.cmd-box{position:relative;padding:9px 62px 9px 10px;border-radius:7px;background:var(--surface-2);border:1px solid var(--border);font-family:var(--mono);font-size:11.5px;color:var(--ink);word-break:break-all;margin-bottom:6px}
+.cmd-box button{position:absolute;top:6px;right:6px}
+.edge-card{padding:9px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface);margin-bottom:7px;cursor:pointer}
+.edge-card:hover{border-color:var(--accent)}
+.edge-card.blocked-card{border-color:var(--rose-border);background:var(--rose-bg)}
+.edge-card p{margin:4px 0 0;font-size:12px;color:var(--ink-2);line-height:1.4}
+.insp-foot{padding:10px 16px;border-top:1px solid var(--border);font-size:11px;color:var(--ink-3);background:var(--surface-2)}
+
+.empty-state{padding:36px 20px;text-align:center;color:var(--ink-3)}
+.empty-state strong{display:block;color:var(--ink);font-size:14px;margin-bottom:4px}
+
+@media(max-width:1120px){
+  .shell{grid-template-columns:188px minmax(0,1fr) 300px}
+}
+@media(max-width:860px){
+  body{overflow:auto}
+  .shell{display:flex;flex-direction:column;overflow:visible}
+  nav.sidebar{flex-direction:row;overflow-x:auto;border-right:0;border-bottom:1px solid var(--border);padding:8px}
+  .nav-group,.nav-footer{display:none}
+  .nav-btn{width:auto;white-space:nowrap}
+  aside.inspector{border-left:0;border-top:1px solid var(--border);max-height:none}
+  main.workspace{overflow:visible}
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+      <rect x="3" y="3" width="7" height="7" rx="1.5" stroke="var(--accent)"/>
+      <rect x="14" y="3" width="7" height="7" rx="1.5" stroke="var(--teal)"/>
+      <rect x="3" y="14" width="7" height="7" rx="1.5" stroke="var(--ink-3)"/>
+      <rect x="14" y="14" width="7" height="7" rx="1.5" stroke="var(--accent)"/>
+      <path d="M10 6.5h4M6.5 10v4M17.5 10v4M10 17.5h4" stroke="var(--ink-3)" stroke-width="1.6"/>
+    </svg>
+    <span>Synapse KB</span>
+  </div>
+  <span class="ws-pill" id="ws-name"></span>
+  <span class="badge mono" id="ws-edition"></span>
+  <div class="spacer"></div>
+  <div class="role-bar" id="role-bar"></div>
+  <input class="control" id="global-search" type="search" placeholder="Filter paths, tables, anchors… (/)" aria-label="Filter workspace">
+  <button class="btn" id="theme-btn" type="button" title="Toggle light/dark theme">Dark</button>
+</header>
+
+<div class="shell" id="shell">
+  <nav class="sidebar" aria-label="Console views">
+    <div class="nav-group">Console</div>
+    <button class="nav-btn active" data-view="overview" type="button"><span>Overview &amp; Coverage</span><span class="count" id="cnt-overview">0</span></button>
+    <button class="nav-btn" data-view="architecture" type="button"><span>Architecture &amp; Links</span><span class="count" id="cnt-arch">0</span></button>
+    <button class="nav-btn" data-view="tables" type="button"><span>Tabular Catalog</span><span class="count" id="cnt-tables">0</span></button>
+    <button class="nav-btn" data-view="governance" type="button"><span>Role Security</span><span class="count" id="cnt-roles">0</span></button>
+    <div class="nav-footer" id="nav-footer"></div>
+  </nav>
+
+  <main class="workspace" id="main"></main>
+
+  <aside class="inspector" id="inspector" aria-label="Evidence inspector"></aside>
+</div>
+
 <script>
 'use strict';
 const DATA = /*__ATLAS_DATA__*/;
-const $=id=>document.getElementById(id);
-const labels={eccezione_deroga:'Exception',prerequisito_vincolo:'Prerequisite',biforcazione_caso:'Conditional branch',appunto_volatile:'Volatile note',appunto_condiviso:'Shared note',correzione_agente:'Explicit correction',ambito_applicazione:'Scope limit',sostituzione_versione:'Supersedes',riferimento_esplicito:'Stated reference',struttura:'Contains'};
-const colors={eccezione_deroga:'#fb7185',prerequisito_vincolo:'#fbbf24',biforcazione_caso:'#60a5fa',appunto_volatile:'#c084fc',appunto_condiviso:'#67e8c7',correzione_agente:'#e2e8f0',ambito_applicazione:'#fb923c',sostituzione_versione:'#f472b6',riferimento_esplicito:'#a3e635'};
-const palette=['#60a5fa','#fbbf24','#f472b6','#34d399','#c084fc','#fb923c','#22d3ee','#a3e635','#f87171','#94a3b8'];
-const folders=[...new Set([...DATA.macro.nodes,...DATA.micro.nodes].map(n=>n.folder))].sort();
-const folderColors=new Map([['Notes','#67e8c7']]);folders.filter(f=>f!=='Notes').forEach((f,i)=>folderColors.set(f,palette[i%palette.length]));
-const kinds=[...new Set([...DATA.macro.edges,...DATA.micro.edges].map(e=>e.kind))].filter(k=>k!=='struttura').sort();
-const radius={folder:13,document:8,note:7};
-const canvas=$('canvas'),ctx=canvas.getContext('2d');
-let nodes=[],edges=[],selected=null,near=new Set(),hover=null,panX=0,panY=0,scale=1,W=1,H=1,drag=null,moved=false,ticks=0,maxTicks=0,raf=0,dirty=true,leaves=0;
-function option(id,value,label){const o=document.createElement('option');o.value=value;o.textContent=label;$(id).append(o)}
-function text(tag,value,parent){const e=document.createElement(tag);e.textContent=value;parent.append(e);return e}
-folders.forEach(f=>{option('folder',f,f);const c=document.createElement('button');c.className='chip';c.dataset.folder=f;const dot=document.createElement('i');dot.style.background=folderColors.get(f);c.append(dot,document.createTextNode(f));c.addEventListener('click',()=>{$('folder').value=$('folder').value===f?'all':f;apply()});$('legend').append(c)});
-kinds.forEach(k=>option('kind',k,labels[k]||k));
-// A large snapshot starts with only the linked nodes: the rest can be switched on.
-$('linked').checked=DATA.macro.nodes.length>250;
 
-function apply(){
- selected=null;near=new Set();hover=null;moved=false;
- const data=DATA[$('mode').value],structure=$('structure').checked,query=$('search').value.toLocaleLowerCase(),folder=$('folder').value,kind=$('kind').value;
- for(const c of $('legend').children)c.classList.toggle('on',c.dataset.folder===folder);
- let pool=data.nodes,links=data.edges.filter(e=>e.kind==='struttura'?structure:(kind==='all'||e.kind===kind));
- if(!structure)pool=pool.filter(n=>n.type!=='folder'&&n.type!=='document');
- const hits=new Set();if(query)for(const e of links)if(e.kind!=='struttura'&&(e.cue+' '+e.anchor+' '+e.kind).toLocaleLowerCase().includes(query)){hits.add(e.source);hits.add(e.target)}
- let keep=new Map();for(const n of pool)if((folder==='all'||n.folder===folder)&&(!query||n.type==='folder'||n.type==='document'||hits.has(n.id)||(n.label+' '+n.path+' '+n.id).toLocaleLowerCase().includes(query)))keep.set(n.id,n);
- links=links.filter(e=>keep.has(e.source)&&keep.has(e.target));
- if(kind!=='all'||query||$('linked').checked){
-  // Keep nodes that take part in a relationship (or match the search), plus the hubs above them.
-  const wanted=new Set();for(const e of links)if(e.kind!=='struttura'){wanted.add(e.source);wanted.add(e.target)}
-  if(query)for(const n of keep.values())if(n.type!=='folder'&&n.type!=='document')wanted.add(n.id);
-  for(let pass=0;pass<2;pass++)for(const e of links)if(e.kind==='struttura'&&wanted.has(e.target))wanted.add(e.source);
-  keep=new Map([...keep].filter(([id])=>wanted.has(id)));links=links.filter(e=>keep.has(e.source)&&keep.has(e.target));
- }
- const shown=[...new Set([...keep.values()].map(n=>n.folder))].sort(),ring=shown.length>1?24*Math.sqrt(keep.size)+80:0,home=new Map(shown.map((f,i)=>[f,[ring*Math.cos(i*2*Math.PI/shown.length),ring*Math.sin(i*2*Math.PI/shown.length)]]));
- const byId=new Map();nodes=[];let i=0;
- for(const n of keep.values()){const h=home.get(n.folder),spread=70*Math.sqrt((i+1)/keep.size)+20,node={...n,i,hx:h[0],hy:h[1],x:h[0]+spread*Math.cos(i*2.39996),y:h[1]+spread*Math.sin(i*2.39996),vx:0,vy:0,r:radius[n.type]||5,color:folderColors.get(n.folder)||'#94a3b8',out:[],inc:[]};nodes.push(node);byId.set(n.id,node);i++}
- edges=links.map(e=>{const edge={...e,a:byId.get(e.source),b:byId.get(e.target),structural:e.kind==='struttura'};if(!edge.structural){edge.a.out.push(edge);edge.b.inc.push(edge)}return edge});
- leaves=nodes.filter(n=>n.type!=='folder'&&n.type!=='document').length;
- const total=data.nodes.filter(n=>n.type!=='folder'&&n.type!=='document').length,rel=data.edges.filter(e=>e.kind!=='struttura').length;
- $('counts').textContent=`Snapshot: ${total}/${data.total_nodes} nodes, ${rel}/${data.total_edges} relationships. Shown now: ${leaves} nodes, ${edges.filter(e=>!e.structural).length} relationships`+($('linked').checked?' (only linked; untick to see the rest)':'')+'. Dotted lines: folder and document membership, not a dependency. Scores rank candidates.';
- $('empty').textContent=nodes.length?'':'No nodes match this view. Change filters or build the index.';
- ticks=0;maxTicks=nodes.length>2500?120:260;listing();fit();kick();
+const $ = id => document.getElementById(id);
+const el = (tag, attrs, ...children) => {
+  const node = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') node.className = v;
+    else if (k === 'text') node.textContent = String(v);
+    else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, String(v));
+  }
+  for (const c of children) {
+    if (c === undefined || c === null || c === false) continue;
+    node.append(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+  }
+  return node;
+};
+const svgEl = (tag, attrs, ...children) => {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+  }
+  for (const c of children) {
+    if (c !== undefined && c !== null) node.append(typeof c === 'string' ? document.createTextNode(c) : c);
+  }
+  return node;
+};
+
+const fmtInt = n => (n === null || n === undefined) ? '—' : Number(n).toLocaleString('en-US');
+const fmtBytes = b => {
+  if (!b && b !== 0) return '—';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  return (b / 1048576).toFixed(1) + ' MB';
+};
+const KIND_LABEL = {
+  eccezione_deroga: 'Exception',
+  prerequisito_vincolo: 'Prerequisite',
+  biforcazione_caso: 'Branch',
+  appunto_volatile: 'Volatile note',
+  appunto_condiviso: 'Shared note',
+  correzione_agente: 'Correction',
+  ambito_applicazione: 'Scope limit',
+  sostituzione_versione: 'Supersedes',
+  riferimento_esplicito: 'Stated ref',
+  struttura: 'Contains',
+};
+const KIND_COLOR = {
+  eccezione_deroga: '#e11d48',
+  prerequisito_vincolo: '#d97706',
+  biforcazione_caso: '#4f46e5',
+  riferimento_esplicito: '#059669',
+  appunto_condiviso: '#7c3aed',
+  correzione_agente: '#0d9488',
+  ambito_applicazione: '#ea580c',
+  sostituzione_versione: '#db2777',
+  appunto_volatile: '#8b5cf6',
+};
+const STATUS_META = {
+  ok: {label: 'Prose OK', cls: 'ok'},
+  tabular: {label: 'Tabular SQLite', cls: 'tabular'},
+  skipped_twin: {label: 'Skipped twin', cls: 'accent'},
+  vuoto: {label: 'Empty', cls: 'warn'},
+};
+
+// Normalize payload (supports both graph-2 and legacy graph-1 gracefully)
+const GOV = DATA.governance || {summary: {}, folders: [], sources: [], doc_links: [], hygiene: {twins: [], candidate_notices: [], duplicates: [], unextracted: []}, guides: [], notes: []};
+const TABLES = DATA.tables || {items: [], joins: []};
+const ROLES = Array.isArray(DATA.roles) ? DATA.roles : [];
+const ACTIVE_EXPORT_ROLE = DATA.active_role || null;
+
+const state = {
+  view: 'overview',
+  roleName: '',            // '' = All (Admin view)
+  search: '',
+  folderFilter: 'all',
+  statusFilter: 'all',
+  archMode: 'topology',    // topology | matrix | explorer
+  archKind: 'all',
+  showSegregated: true,
+  explorerLevel: 'macro',
+  selectedTable: TABLES.items[0] ? TABLES.items[0].name : null,
+  selectedRoleAudit: ROLES[0] ? ROLES[0].name : null,
+  selectedItem: null,      // {kind, data}
+  topo: {x: 0, y: 0, scale: 1},
+  theme: 'light',
+};
+
+function currentRoleObj() {
+  if (!state.roleName) return null;
+  return ROLES.find(r => r.name === state.roleName) || null;
 }
 
-// Layout: springs plus repulsion limited to neighbouring grid cells, so cost grows with the
-// number of nodes, not its square. It runs in slices of a frame and then stops completely.
-function step(){
- const cell=150,grid=new Map();
- for(const n of nodes){n.vx-=(n.x-n.hx)*.012;n.vy-=(n.y-n.hy)*.012;n.cx=Math.floor(n.x/cell);n.cy=Math.floor(n.y/cell);const key=n.cx*100003+n.cy;let list=grid.get(key);if(!list)grid.set(key,list=[]);list.push(n)}
- for(const a of nodes)for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++){const list=grid.get((a.cx+dx)*100003+a.cy+dy);if(!list)continue;for(const b of list){if(b.i<=a.i)continue;const x=a.x-b.x||.01,y=a.y-b.y||.01,d2=x*x+y*y;if(d2>cell*cell)continue;const f=140/Math.max(60,d2);a.vx+=x*f;a.vy+=y*f;b.vx-=x*f;b.vy-=y*f}}
- for(const e of edges){const a=e.a,b=e.b,x=b.x-a.x,y=b.y-a.y,d=Math.max(1,Math.hypot(x,y)),f=e.structural?(d-(a.type==='folder'?140:45))*.03:(d-130)*.004;a.vx+=x/d*f;a.vy+=y/d*f;b.vx-=x/d*f;b.vy-=y/d*f}
- for(const n of nodes){if(drag&&drag.node===n){n.vx=n.vy=0;continue}n.x+=n.vx*.5;n.y+=n.vy*.5;n.vx*=.6;n.vy*=.6}
+function roleSets() {
+  const r = currentRoleObj();
+  if (!r) return null;
+  return {
+    role: r,
+    visPaths: new Set(r.visible_paths || []),
+    hidPaths: new Set(r.hidden_paths || []),
+    visTables: new Set(r.visible_tables || []),
+    hidTables: new Set(r.hidden_tables || []),
+    visNotes: new Set(r.visible_note_ids || []),
+    visGuides: new Set(r.visible_guides || []),
+  };
 }
-function frame(){raf=0;if(ticks<maxTicks){const start=performance.now();do{step();ticks++}while(ticks<maxTicks&&performance.now()-start<10);if(!moved&&(ticks%40===0||ticks>=maxTicks))fit();dirty=true}if(dirty){dirty=false;draw()}if(ticks<maxTicks)kick()}
-function kick(){dirty=true;if(!raf)raf=requestAnimationFrame(frame)}
-function resize(){const box=$('stage').getBoundingClientRect(),ratio=window.devicePixelRatio||1;W=Math.max(1,box.width);H=Math.max(1,box.height);canvas.width=Math.round(W*ratio);canvas.height=Math.round(H*ratio);canvas.style.width=W+'px';canvas.style.height=H+'px';kick()}
-function fit(){if(!nodes.length){panX=W/2;panY=H/2;scale=1;return kick()}let x0=1e9,x1=-1e9,y0=1e9,y1=-1e9;for(const n of nodes){x0=Math.min(x0,n.x);x1=Math.max(x1,n.x);y0=Math.min(y0,n.y);y1=Math.max(y1,n.y)}scale=Math.max(.08,Math.min(1.6,.9*Math.min(W/Math.max(1,x1-x0+160),H/Math.max(1,y1-y0+60))));panX=W/2-scale*(x0+x1)/2;panY=H/2-scale*(y0+y1)/2;kick()}
-function lit(e){return !selected||e.a===selected||e.b===selected}
-function draw(){
- const ratio=window.devicePixelRatio||1;ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,W,H);ctx.translate(panX,panY);ctx.scale(scale,scale);
- const px=1/scale;
- ctx.setLineDash([2*px,4*px]);ctx.lineWidth=px;
- for(const pass of [false,true]){ctx.globalAlpha=pass?.55:(selected?.08:.3);for(const [folder,color] of folderColors){ctx.strokeStyle=color;ctx.beginPath();let any=false;for(const e of edges)if(e.structural&&e.a.folder===folder&&(lit(e)&&!!selected)===pass){ctx.moveTo(e.a.x,e.a.y);ctx.lineTo(e.b.x,e.b.y);any=true}if(any)ctx.stroke()}}
- ctx.setLineDash([]);ctx.lineWidth=Math.max(1.6*px,1.2);
- const dense=edges.length-nodes.length;for(const e of edges){if(e.structural)continue;const on=lit(e),color=colors[e.kind]||'#cbd5e1';ctx.globalAlpha=!on?.07:selected||dense<160?.9:.45;ctx.strokeStyle=ctx.fillStyle=color;const x=e.b.x-e.a.x,y=e.b.y-e.a.y,d=Math.max(1,Math.hypot(x,y)),ux=x/d,uy=y/d,tx=e.b.x-ux*(e.b.r+2),ty=e.b.y-uy*(e.b.r+2),s=Math.max(6,5*px);ctx.beginPath();ctx.moveTo(e.a.x,e.a.y);ctx.lineTo(tx,ty);ctx.stroke();ctx.beginPath();ctx.moveTo(tx,ty);ctx.lineTo(tx-ux*s-uy*s*.5,ty-uy*s+ux*s*.5);ctx.lineTo(tx-ux*s+uy*s*.5,ty-uy*s-ux*s*.5);ctx.fill()}
- for(const n of nodes){const on=!selected||n===selected||near.has(n);ctx.globalAlpha=on?1:.25;ctx.beginPath();ctx.arc(n.x,n.y,n.r,0,6.2832);if(n.type==='folder'){ctx.fillStyle='#0b1120';ctx.fill();ctx.lineWidth=4;ctx.strokeStyle=n.color;ctx.stroke()}else{ctx.fillStyle=n.color;ctx.globalAlpha*=n.type==='document'||n.type==='note'?1:.8;ctx.fill()}if(n===selected||n===hover){ctx.globalAlpha=1;ctx.lineWidth=2*px;ctx.strokeStyle='#fff';ctx.beginPath();ctx.arc(n.x,n.y,n.r+3*px,0,6.2832);ctx.stroke()}}
- // Labels: folders and documents always; passages only when they can be read.
- const leafLabels=leaves<=140||scale>=1.15;ctx.textBaseline='middle';
- for(const n of nodes){const hub=n.type==='folder'||n.type==='document',focus=n===selected||n===hover||near.has(n);if(!hub&&!focus&&!leafLabels)continue;if(selected&&!focus&&!hub)continue;ctx.globalAlpha=!selected||focus?1:.35;const sizePx=n.type==='folder'?15:n.type==='document'?12:11,font=Math.max(sizePx,(n.type==='folder'?13:hub?9:0)*px);ctx.font=(hub?'600 ':'')+font+'px system-ui,sans-serif';ctx.fillStyle=n.type==='folder'?'#f8fafc':hub?'#e2e8f0':'#ced8e9';ctx.fillText(n.label.length>40?n.label.slice(0,39)+'…':n.label,n.x+n.r+5*Math.max(1,px*.6),n.y)}
- ctx.globalAlpha=1;
+
+function isPathVisible(path, rs) {
+  if (!rs) return true;
+  return rs.visPaths.has(path);
 }
-function at(ev){const box=canvas.getBoundingClientRect(),x=(ev.clientX-box.left-panX)/scale,y=(ev.clientY-box.top-panY)/scale;let best=null,limit=1e9;for(const n of nodes){const d=Math.hypot(n.x-x,n.y-y)-n.r;if(d<6/scale&&d<limit){best=n;limit=d}}return {x,y,node:best}}
 
-function listing(){const p=$('inspector');p.replaceChildren();text('h2','Select a node',p);text('p','Click a node, or pick one below. Drag nodes to arrange, drag the background to pan, use the wheel to zoom. Passage titles appear when you zoom in or select a node.',p);text('p',DATA.notice,p);
- const hubs=nodes.filter(n=>n.type==='document'),list=(hubs.length?hubs:[...nodes].sort((a,b)=>b.out.length+b.inc.length-a.out.length-a.inc.length)).slice(0,120);
- let last=null;for(const n of list.sort((a,b)=>a.folder.localeCompare(b.folder)||a.label.localeCompare(b.label))){if(n.folder!==last){last=n.folder;text('h3',n.folder,p).style.color=folderColors.get(n.folder)}const b=text('button',n.label,p);b.className='item';b.addEventListener('click',()=>inspect(n,true))}}
-function inspect(n,center){selected=n;near=new Set();for(const e of edges)if(e.a===n)near.add(e.b);else if(e.b===n)near.add(e.a);
- if(center){moved=true;scale=Math.max(scale,.9);panX=W/2-n.x*scale;panY=H/2-n.y*scale}
- const p=$('inspector');p.replaceChildren();const back=text('button','← All documents',p);back.addEventListener('click',()=>{selected=null;near=new Set();listing();kick()});
- text('h2',n.label,p);text('p',n.path+(n.type==='folder'?'':':'+n.line),p);const chip=text('span',n.folder,p);chip.className='chip';chip.style.borderColor=folderColors.get(n.folder);if(n.status)text('p',n.status+' / '+n.author,p);text('pre',n.command,p);text('p','Run this command from the workspace. Read complete passages and note bodies.',p);
- const inside=edges.filter(e=>e.structural&&e.a===n).map(e=>e.b);if(inside.length){text('h3','Contains ('+inside.length+')',p);for(const child of inside.slice(0,150)){const b=text('button',child.label,p);b.className='item';b.addEventListener('click',()=>inspect(child,true))}}
- for(const[title,list,incoming]of [['Outgoing',n.out,false],['Incoming',n.inc,true]]){if(n.type==='folder'||n.type==='document')continue;text('h3',title+' ('+list.length+')',p);for(const e of list){const target=incoming?e.a:e.b,card=document.createElement('div');card.className='card';card.tabIndex=0;card.setAttribute('role','button');text('div',(labels[e.kind]||e.kind)+' / '+e.origin,card).className='tag';text('strong',target.label,card);text('p',e.cue,card);text('p','Anchor: '+e.anchor+' · score '+e.score,card);card.addEventListener('click',()=>inspect(target,true));card.addEventListener('keydown',ev=>{if(ev.key==='Enter')inspect(target,true)});p.append(card)}}
- kick()}
+function isTableVisible(name, rs) {
+  if (!rs) return true;
+  return rs.visTables.has(name);
+}
 
-canvas.addEventListener('pointerdown',ev=>{const hit=at(ev);canvas.setPointerCapture(ev.pointerId);drag={node:hit.node,sx:ev.clientX,sy:ev.clientY,px:panX,py:panY,far:false};canvas.style.cursor='grabbing'});
-canvas.addEventListener('pointermove',ev=>{if(!drag){const hit=at(ev).node;if(hit!==hover){hover=hit;canvas.style.cursor=hit?'pointer':'grab';kick()}return}if(Math.hypot(ev.clientX-drag.sx,ev.clientY-drag.sy)>4)drag.far=true;if(!drag.far)return;moved=true;if(drag.node){const w=at(ev);drag.node.x=w.x;drag.node.y=w.y}else{panX=drag.px+ev.clientX-drag.sx;panY=drag.py+ev.clientY-drag.sy}kick()});
-canvas.addEventListener('pointerup',()=>{if(drag&&!drag.far&&drag.node)inspect(drag.node,false);drag=null;canvas.style.cursor='grab'});
-canvas.addEventListener('pointercancel',()=>{drag=null});
-canvas.addEventListener('wheel',ev=>{ev.preventDefault();moved=true;const box=canvas.getBoundingClientRect(),mx=ev.clientX-box.left,my=ev.clientY-box.top,next=Math.max(.05,Math.min(6,scale*(ev.deltaY>0?.88:1.14)));panX=mx-(mx-panX)*next/scale;panY=my-(my-panY)*next/scale;scale=next;kick()},{passive:false});
-canvas.addEventListener('keydown',ev=>{const move={ArrowLeft:[40,0],ArrowRight:[-40,0],ArrowUp:[0,40],ArrowDown:[0,-40]}[ev.key];if(move){panX+=move[0];panY+=move[1]}else if(ev.key==='+'||ev.key==='=')scale=Math.min(6,scale*1.15);else if(ev.key==='-')scale=Math.max(.05,scale*.87);else return;ev.preventDefault();moved=true;kick()});
-for(const id of ['mode','kind','folder','structure','linked'])$(id).addEventListener('change',apply);
-let typing=0;$('search').addEventListener('input',()=>{clearTimeout(typing);typing=setTimeout(apply,180)});
-$('reset').addEventListener('click',()=>{moved=false;fit()});window.addEventListener('resize',resize);
-resize();apply();
-</script></body></html>
+function copyText(str, btn) {
+  const done = () => {
+    const prev = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = prev; }, 1200);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(str).then(done, () => fallbackCopy(str, done));
+  } else {
+    fallbackCopy(str, done);
+  }
+}
+function fallbackCopy(str, cb) {
+  const ta = document.createElement('textarea');
+  ta.value = str;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); } catch (_) {}
+  document.body.removeChild(ta);
+  cb();
+}
+
+function cmdBox(command) {
+  const withRole = state.roleName && !command.includes('--role') && !ACTIVE_EXPORT_ROLE
+    ? command + ' --role ' + state.roleName
+    : command;
+  const btn = el('button', {class: 'btn sm', type: 'button', text: 'Copy', onclick: () => copyText(withRole, btn)});
+  return el('div', {class: 'cmd-box'}, withRole, btn);
+}
+
+function initTheme() {
+  let saved = 'light';
+  try { saved = localStorage.getItem('synapse-kb-theme') || 'light'; } catch (_) {}
+  applyTheme(saved);
+  $('theme-btn').addEventListener('click', () => {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+  });
+}
+function applyTheme(theme) {
+  state.theme = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', state.theme);
+  $('theme-btn').textContent = state.theme === 'dark' ? 'Light' : 'Dark';
+  try { localStorage.setItem('synapse-kb-theme', state.theme); } catch (_) {}
+}
+
+function initChrome() {
+  const ws = DATA.workspace || {name: 'Workspace', edition: DATA.edition || '?'};
+  $('ws-name').textContent = ws.name;
+  $('ws-edition').textContent = 'ed. ' + (ws.edition || DATA.edition || '—');
+
+  const rb = $('role-bar');
+  rb.replaceChildren();
+  if (ACTIVE_EXPORT_ROLE) {
+    rb.append(
+      el('span', {class: 'badge accent'},
+        'Role export: ' + ACTIVE_EXPORT_ROLE.name + ' (' + ACTIVE_EXPORT_ROLE.preset + ' · ' + ACTIVE_EXPORT_ROLE.permission + ')')
+    );
+  } else if (ROLES.length) {
+    rb.append(el('span', {class: 'role-label', text: 'Role view'}));
+    const sel = el('select', {class: 'control role-select', id: 'role-select', 'aria-label': 'Active role perspective'});
+    sel.append(el('option', {value: '', text: 'All sources (Admin view)'}));
+    for (const r of ROLES) {
+      sel.append(el('option', {
+        value: r.name,
+        text: `${r.name} — ${r.preset} · ${r.permission} (${r.hidden_paths.length} hidden)`
+      }));
+    }
+    sel.value = state.roleName;
+    sel.addEventListener('change', () => {
+      state.roleName = sel.value;
+      sel.classList.toggle('active-role', Boolean(state.roleName));
+      renderAll();
+    });
+    rb.append(sel);
+  } else {
+    rb.append(el('span', {class: 'badge', title: 'Run `role init` to configure visibility boundaries', text: 'Single-owner mode'}));
+  }
+
+  for (const btn of document.querySelectorAll('.nav-btn')) {
+    btn.addEventListener('click', () => {
+      state.view = btn.dataset.view;
+      for (const b of document.querySelectorAll('.nav-btn')) b.classList.toggle('active', b === btn);
+      renderMain();
+    });
+  }
+
+  let t = 0;
+  $('global-search').addEventListener('input', ev => {
+    clearTimeout(t);
+    t = setTimeout(() => { state.search = ev.target.value.trim().toLowerCase(); renderMain(); }, 140);
+  });
+  window.addEventListener('keydown', ev => {
+    if (ev.key === '/' && document.activeElement !== $('global-search') && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+      ev.preventDefault();
+      $('global-search').focus();
+    }
+  });
+}
+
+function updateSidebarStats() {
+  const rs = roleSets();
+  const visSources = GOV.sources.filter(s => isPathVisible(s.path, rs));
+  const visTables = TABLES.items.filter(t => isTableVisible(t.name, rs));
+  const visLinks = GOV.doc_links.filter(l => isPathVisible(l.src_path, rs) && isPathVisible(l.dst_path, rs));
+  const visJoins = TABLES.joins.filter(j => isTableVisible(j.left_table, rs) && isTableVisible(j.right_table, rs));
+  $('cnt-overview').textContent = fmtInt(visSources.length);
+  $('cnt-arch').textContent = fmtInt(visLinks.length + visJoins.length);
+  $('cnt-tables').textContent = fmtInt(visTables.length);
+  $('cnt-roles').textContent = ACTIVE_EXPORT_ROLE ? '1' : fmtInt(ROLES.length);
+
+  const foot = $('nav-footer');
+  foot.replaceChildren();
+  const ws = DATA.workspace || {};
+  foot.append(
+    el('div', {class: 'kv'}, el('span', {text: 'Prose words'}), el('strong', {class: 'num', text: fmtInt(visSources.reduce((a, s) => a + (s.words || 0), 0))})),
+    el('div', {class: 'kv'}, el('span', {text: 'Tabular rows'}), el('strong', {class: 'num', text: fmtInt(visTables.reduce((a, t) => a + (t.rows || 0), 0))})),
+    el('div', {class: 'kv'}, el('span', {text: 'Snapshot'}), el('strong', {class: 'mono', text: (ws.generated_at || '').slice(0, 10) || 'offline'})),
+    el('div', {style: 'margin-top:6px;line-height:1.35', text: '100% offline snapshot. Automatic edges are candidates to verify against source text.'})
+  );
+}
+
+function renderAll() {
+  updateSidebarStats();
+  renderMain();
+  renderInspector();
+}
+
+function renderMain() {
+  const main = $('main');
+  main.replaceChildren();
+  if (state.view === 'overview') renderOverview(main);
+  else if (state.view === 'architecture') renderArchitecture(main);
+  else if (state.view === 'tables') renderTables(main);
+  else if (state.view === 'governance') renderGovernance(main);
+}
+
+/* ==================== VIEW 1: OVERVIEW & COVERAGE ==================== */
+function renderOverview(root) {
+  const rs = roleSets();
+  const allSrc = GOV.sources;
+  const visSrc = allSrc.filter(s => isPathVisible(s.path, rs));
+  const hidSrc = allSrc.filter(s => !isPathVisible(s.path, rs));
+  const visTables = TABLES.items.filter(t => isTableVisible(t.name, rs));
+  const visJoins = TABLES.joins.filter(j => isTableVisible(j.left_table, rs) && isTableVisible(j.right_table, rs));
+  const totalWords = visSrc.reduce((a, s) => a + (s.words || 0), 0);
+  const totalPassages = visSrc.reduce((a, s) => a + (s.passages || 0), 0);
+  const totalRows = visTables.reduce((a, t) => a + (t.rows || 0), 0);
+  const unaccounted = visSrc.filter(s => !s.accounted).length;
+  const accountedPct = visSrc.length ? Math.round(((visSrc.length - unaccounted) / visSrc.length) * 100) : 100;
+  const visDocLinks = GOV.doc_links.filter(l => isPathVisible(l.src_path, rs) && isPathVisible(l.dst_path, rs)).length;
+  const blockedEdgesCount = rs ? rs.role.blocked_edges_count : 0;
+
+  root.append(
+    el('div', {class: 'view-head'},
+      el('div', {},
+        el('h1', {text: 'Collection Overview & Source Coverage'}),
+        el('p', {text: rs
+          ? `Viewing boundary for role "${rs.role.name}" (${rs.role.preset} · ${rs.role.permission}). Segregated files are marked in rose.`
+          : 'Complete inventory of indexed prose sources, structured tables, coverage gaps and hygiene signals.'})
+      ),
+      rs ? el('span', {class: 'badge blocked'}, `${hidSrc.length} sources segregated · ${blockedEdgesCount} cross-boundary edges blocked`) : null
+    )
+  );
+
+  const kpis = el('div', {class: 'kpi-grid'},
+    kpiCard('Visible Sources', fmtInt(visSrc.length),
+      rs ? `${hidSrc.length} segregated by ${rs.role.name}` : `${GOV.summary.prose_ok || 0} prose · ${GOV.summary.tabular || 0} tabular · ${GOV.summary.skipped_twins || 0} twins`),
+    kpiCard('Prose Passages', fmtInt(totalPassages), `${fmtInt(totalWords)} words indexed`),
+    kpiCard('Structured Data', fmtInt(totalRows), `${visTables.length} table${visTables.length === 1 ? '' : 's'} · ${visJoins.length} inferred join${visJoins.length === 1 ? '' : 's'}`),
+    kpiCard('Cross-Doc Links', fmtInt(visDocLinks),
+      rs && blockedEdgesCount ? `${blockedEdgesCount} leaks blocked by role` : `${fmtInt(GOV.summary.total_dependencies || 0)} passage candidates · ${GOV.summary.total_notes || 0} notes`,
+      rs && blockedEdgesCount ? 'danger' : null),
+    kpiCard('Accounted Coverage', accountedPct + '%',
+      unaccounted ? `${unaccounted} unextracted source${unaccounted === 1 ? '' : 's'}` : 'All visible files accounted',
+      unaccounted ? 'warn' : 'ok')
+  );
+  root.append(kpis);
+
+  // Source Coverage Matrix
+  const q = state.search;
+  const folders = ['all', ...new Set(allSrc.map(s => s.folder))];
+  const filtered = allSrc.filter(s => {
+    if (rs && !state.showSegregated && !isPathVisible(s.path, rs)) return false;
+    if (state.folderFilter !== 'all' && s.folder !== state.folderFilter) return false;
+    if (state.statusFilter === 'visible' && !isPathVisible(s.path, rs)) return false;
+    if (state.statusFilter === 'segregated' && isPathVisible(s.path, rs)) return false;
+    if (state.statusFilter === 'unextracted' && s.accounted) return false;
+    if (state.statusFilter === 'tabular' && s.status !== 'tabular') return false;
+    if (state.statusFilter === 'prose' && s.status !== 'ok') return false;
+    if (q && !(s.path + ' ' + s.status + ' ' + (s.table_name || '') + ' ' + s.sha256).toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const folderChips = el('div', {class: 'chips'});
+  for (const f of folders) {
+    folderChips.append(el('button', {
+      type: 'button',
+      class: 'chip' + (state.folderFilter === f ? ' on' : ''),
+      text: f === 'all' ? `All folders (${allSrc.length})` : f,
+      onclick: () => { state.folderFilter = f; renderMain(); }
+    }));
+  }
+
+  const statusSel = el('select', {class: 'control', 'aria-label': 'Filter source status'});
+  for (const [val, lbl] of [['all', 'All types'], ['prose', 'Prose OK'], ['tabular', 'Tabular'], ['unextracted', 'Unextracted'], ...(rs ? [['visible', 'Visible only'], ['segregated', 'Segregated only']] : [])]) {
+    statusSel.append(el('option', {value: val, text: lbl}));
+  }
+  statusSel.value = state.statusFilter;
+  statusSel.addEventListener('change', () => { state.statusFilter = statusSel.value; renderMain(); });
+
+  const tbody = el('tbody');
+  for (const s of filtered.slice(0, 300)) {
+    const vis = isPathVisible(s.path, rs);
+    const sm = STATUS_META[s.status] || {label: s.status, cls: s.accounted ? 'accent' : 'danger'};
+    const isSel = state.selectedItem && state.selectedItem.kind === 'source' && state.selectedItem.data.path === s.path;
+    const vol = s.status === 'tabular'
+      ? `${fmtInt(s.rows)} rows · ${s.cols} cols`
+      : s.status === 'ok'
+        ? `${fmtInt(s.words)} words · ${fmtInt(s.passages)} pass.`
+        : fmtBytes(s.size);
+    const tr = el('tr', {
+      class: (isSel ? 'selected ' : '') + (!vis ? 'segregated' : ''),
+      onclick: () => selectItem('source', s),
+    },
+      el('td', {class: 'path-cell'},
+        el('div', {text: s.path}),
+        s.table_name ? el('div', {class: 'sub-cell mono', text: 'table: ' + s.table_name}) :
+          (s.warnings && s.warnings.length ? el('div', {class: 'sub-cell', text: s.warnings[0]}) : null)
+      ),
+      el('td', {}, el('span', {class: 'badge ' + sm.cls, text: sm.label})),
+      el('td', {class: 'right num'}, vol),
+      el('td', {class: 'right num'}, s.outgoing || s.incoming ? `${s.outgoing} → / ${s.incoming} ←` : '—'),
+      el('td', {class: 'mono muted'}, s.sha256 || '—'),
+      rs ? el('td', {}, el('span', {class: 'badge ' + (vis ? 'visible' : 'blocked'), text: vis ? 'Visible' : 'Segregated'})) : null
+    );
+    tbody.append(tr);
+  }
+
+  const table = el('table', {class: 'data'},
+    el('thead', {}, el('tr', {},
+      el('th', {text: 'Source Path'}),
+      el('th', {text: 'Status'}),
+      el('th', {class: 'right', text: 'Volume'}),
+      el('th', {class: 'right', text: 'Links'}),
+      el('th', {text: 'SHA-256'}),
+      rs ? el('th', {text: 'Role Boundary'}) : null
+    )),
+    tbody
+  );
+
+  root.append(el('div', {class: 'panel'},
+    el('div', {class: 'panel-head'},
+      el('h2', {text: `Source Coverage Matrix (${filtered.length}${filtered.length > 300 ? ', showing 300' : ''})`}),
+      el('div', {class: 'toolbar'}, statusSel)
+    ),
+    el('div', {class: 'panel-body', style: 'padding-bottom:10px'}, folderChips),
+    filtered.length
+      ? el('div', {class: 'table-wrap'}, table)
+      : el('div', {class: 'empty-state'}, el('strong', {text: 'No matching sources'}), 'Adjust folder, status or search filters.')
+  ));
+
+  // Hygiene & Governance Audit Cards
+  const hy = GOV.hygiene || {twins: [], candidate_notices: [], duplicates: [], unextracted: []};
+  const visTwins = (hy.twins || []).filter(tw => isPathVisible(tw.text_path, rs) || isPathVisible(tw.binary_path, rs));
+  const visNotices = (hy.candidate_notices || []).filter(n => isPathVisible(n.path, rs));
+  const visUnext = (hy.unextracted || []).filter(u => isPathVisible(u.path, rs));
+  const visDups = (hy.duplicates || []).filter(d => d.paths.some(p => isPathVisible(p, rs)));
+
+  const auditCards = el('div', {class: 'grid-2'});
+
+  // Hygiene panel
+  const hyBody = el('div', {class: 'panel-body', style: 'display:flex;flex-direction:column;gap:8px'});
+  if (!visTwins.length && !visNotices.length && !visUnext.length && !visDups.length) {
+    hyBody.append(el('div', {class: 'callout ok'}, 'No unextracted files, exact duplicates, or unresolved hygiene alerts in the active view.'));
+  } else {
+    if (visTwins.length) {
+      hyBody.append(el('div', {class: 'callout accent'},
+        el('div', {},
+          el('strong', {text: `Cross-format twins (${visTwins.length})`}),
+          ...visTwins.slice(0, 6).map(tw => el('div', {class: 'sub-cell mono', style: 'margin-top:3px',
+            text: `${tw.text_path} ⇄ ${tw.binary_path} (${tw.action || 'detected'})`}))
+        )));
+    }
+    if (visNotices.length) {
+      hyBody.append(el('div', {class: 'callout warn'},
+        el('div', {},
+          el('strong', {text: `Candidate notices for review (${visNotices.length})`}),
+          ...visNotices.slice(0, 5).map(n => el('div', {class: 'sub-cell', style: 'margin-top:3px',
+            text: `${n.path} [${n.position}]: ${n.excerpt}`}))
+        )));
+    }
+    if (visUnext.length) {
+      hyBody.append(el('div', {class: 'callout danger'},
+        el('div', {},
+          el('strong', {text: `Unextracted sources (${visUnext.length})`}),
+          ...visUnext.slice(0, 6).map(u => el('div', {class: 'sub-cell', style: 'margin-top:3px',
+            text: `${u.path} (${u.status}) — ${(u.warnings || [])[0] || 'not indexed'}`}))
+        )));
+    }
+    if (visDups.length) {
+      hyBody.append(el('div', {class: 'callout'},
+        el('div', {},
+          el('strong', {text: `Exact SHA-256 duplicates (${visDups.length} group${visDups.length === 1 ? '' : 's'})`}),
+          ...visDups.slice(0, 5).map(d => el('div', {class: 'sub-cell mono', style: 'margin-top:3px',
+            text: `${d.sha256}: ${d.paths.join(' = ')}`}))
+        )));
+    }
+  }
+  auditCards.append(el('div', {class: 'panel'},
+    el('div', {class: 'panel-head'}, el('h2', {text: 'Document Hygiene & Notices'})),
+    hyBody
+  ));
+
+  // Guides & Notes panel
+  const visGuides = (GOV.guides || []).filter(g => !rs || rs.visGuides.has(g.scope));
+  const visNotes = (GOV.notes || []).filter(n => !rs || rs.visNotes.has(n.id));
+  const gnBody = el('div', {class: 'panel-body', style: 'display:flex;flex-direction:column;gap:10px'});
+  gnBody.append(
+    el('div', {},
+      el('div', {class: 'sec', style: 'font-weight:600;margin-bottom:5px', text: `Branch Guides (${visGuides.length})`}),
+      visGuides.length
+        ? el('div', {class: 'chips'}, ...visGuides.map(g => el('span', {class: 'badge violet', text: `${g.scope} (${fmtInt(g.chars)} ch)`})))
+        : el('div', {class: 'muted', text: rs ? 'No workspace guides exposed to this role.' : 'No branch guides saved yet.'})
+    ),
+    el('div', {},
+      el('div', {class: 'sec', style: 'font-weight:600;margin-bottom:5px', text: `Active Shared Notes & Precedents (${visNotes.length})`}),
+      visNotes.length
+        ? el('div', {}, ...visNotes.slice(0, 5).map(n => el('div', {
+            class: 'edge-card',
+            onclick: () => selectItem('note', n)
+          },
+            el('div', {style: 'display:flex;justify-content:space-between;gap:8px'},
+              el('strong', {text: `#${n.id} ${n.title}`}),
+              el('span', {class: 'badge violet', text: n.status})
+            ),
+            el('p', {text: n.body_preview})
+          )))
+        : el('div', {class: 'muted', text: rs ? 'No shared notes exposed to this role.' : 'No active shared notes.'})
+    )
+  );
+  auditCards.append(el('div', {class: 'panel'},
+    el('div', {class: 'panel-head'}, el('h2', {text: 'Guidance & Attributed Memory'})),
+    gnBody
+  ));
+  root.append(auditCards);
+}
+
+function kpiCard(label, value, sub, badgeCls) {
+  return el('div', {class: 'kpi'},
+    el('div', {class: 'k-label', text: label}),
+    el('div', {class: 'k-val', text: value}),
+    el('div', {class: 'k-sub'}, badgeCls ? el('span', {class: 'badge ' + badgeCls, text: sub}) : sub)
+  );
+}
+
+/* ==================== VIEW 2: ARCHITECTURE & TOPOLOGY ==================== */
+function renderArchitecture(root) {
+  const rs = roleSets();
+  const seg = el('div', {class: 'seg'},
+    ...[['topology', 'Layered Topology'], ['matrix', 'Cross-Doc Links'], ['explorer', 'Section & Passage Tree']].map(([id, lbl]) =>
+      el('button', {
+        type: 'button',
+        class: state.archMode === id ? 'active' : '',
+        text: lbl,
+        onclick: () => { state.archMode = id; renderMain(); }
+      })
+    )
+  );
+
+  const kinds = [...new Set(GOV.doc_links.map(l => l.kind))].sort();
+  const kindSel = el('select', {class: 'control', 'aria-label': 'Relationship kind'});
+  kindSel.append(el('option', {value: 'all', text: 'All relation kinds'}));
+  for (const k of kinds) kindSel.append(el('option', {value: k, text: KIND_LABEL[k] || k}));
+  kindSel.value = state.archKind;
+  kindSel.addEventListener('change', () => { state.archKind = kindSel.value; renderMain(); });
+
+  const segToggle = rs ? el('label', {style: 'display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink-2);cursor:pointer'},
+    (() => {
+      const cb = el('input', {type: 'checkbox', checked: state.showSegregated});
+      cb.addEventListener('change', () => { state.showSegregated = cb.checked; renderMain(); });
+      return cb;
+    })(),
+    'Show segregated & blocked'
+  ) : null;
+
+  root.append(el('div', {class: 'view-head'},
+    el('div', {},
+      el('h1', {text: 'Knowledge Architecture & Evidence Topology'}),
+      el('p', {text: 'Deterministic layered map of prose sources, cross-document dependencies, role boundaries and structured tables.'})
+    ),
+    el('div', {class: 'toolbar'}, seg, kindSel, segToggle)
+  ));
+
+  if (state.archMode === 'topology') renderLayeredSvg(root, rs);
+  else if (state.archMode === 'matrix') renderLinkMatrix(root, rs);
+  else renderSectionExplorer(root, rs);
+}
+
+function renderLayeredSvg(root, rs) {
+  const q = state.search;
+  const proseDocs = GOV.sources.filter(s => s.status === 'ok' || s.status === 'vuoto' || s.status === 'skipped_twin')
+    .filter(s => (!rs || state.showSegregated || isPathVisible(s.path, rs)))
+    .filter(s => !q || s.path.toLowerCase().includes(q));
+  const tableItems = TABLES.items
+    .filter(t => (!rs || state.showSegregated || isTableVisible(t.name, rs)))
+    .filter(t => !q || (t.name + ' ' + t.source_path).toLowerCase().includes(q));
+
+  // Group prose docs by folder
+  const byFolder = new Map();
+  for (const d of proseDocs) {
+    if (!byFolder.has(d.folder)) byFolder.set(d.folder, []);
+    byFolder.get(d.folder).push(d);
+  }
+  const MAX_DOCS = 28;
+  const shownDocs = proseDocs.slice(0, MAX_DOCS);
+  const shownDocSet = new Set(shownDocs.map(d => d.path));
+
+  const links = GOV.doc_links.filter(l => {
+    if (state.archKind !== 'all' && l.kind !== state.archKind) return false;
+    if (!shownDocSet.has(l.src_path) || !shownDocSet.has(l.dst_path)) return false;
+    if (rs && !state.showSegregated && (!isPathVisible(l.src_path, rs) || !isPathVisible(l.dst_path, rs))) return false;
+    return true;
+  });
+
+  // Layout coordinates (deterministic, generous whitespace)
+  const LEFT_X = 36, CARD_W = 268, CARD_H = 50, GAP_Y = 12, FOLDER_PAD = 30;
+  const MID_X = 430;
+  const RIGHT_X = 635, TAB_W = 276, TAB_H = 66, TAB_GAP = 16;
+
+  const docPos = new Map();
+  const folderBoxes = [];
+  let y = 56;
+  const foldersSorted = [...byFolder.keys()].sort();
+  for (const folder of foldersSorted) {
+    const items = byFolder.get(folder).filter(d => shownDocSet.has(d.path));
+    if (!items.length) continue;
+    const fTop = y;
+    y += FOLDER_PAD;
+    for (const d of items) {
+      docPos.set(d.path, {x: LEFT_X + 12, y, w: CARD_W, h: CARD_H, doc: d});
+      y += CARD_H + GAP_Y;
+    }
+    folderBoxes.push({folder, x: LEFT_X, y: fTop, w: CARD_W + 24, h: y - fTop + 4, count: items.length});
+    y += 18;
+  }
+
+  const tabPos = new Map();
+  let ty = 56;
+  for (const t of tableItems) {
+    tabPos.set(t.name, {x: RIGHT_X, y: ty, w: TAB_W, h: TAB_H, table: t});
+    ty += TAB_H + TAB_GAP;
+  }
+
+  const W = 1040;
+  const H = Math.max(460, y + 40, ty + 60);
+
+  const svg = svgEl('svg', {viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Layered knowledge architecture diagram'});
+  const defs = svgEl('defs');
+  const mkArrow = (id, color) => {
+    const m = svgEl('marker', {id, viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse'});
+    m.append(svgEl('path', {d: 'M 0 1.5 L 8.5 5 L 0 8.5 z', fill: color}));
+    defs.append(m);
+  };
+  mkArrow('arr-default', '#64748b');
+  mkArrow('arr-rose', '#e11d48');
+  mkArrow('arr-indigo', '#4f46e5');
+  mkArrow('arr-emerald', '#059669');
+  mkArrow('arr-amber', '#d97706');
+  mkArrow('arr-teal', '#0d9488');
+  svg.append(defs);
+
+  const vp = svgEl('g', {id: 'topo-vp'});
+  svg.append(vp);
+
+  // Column headers
+  const colHdr = (x, title, sub) => {
+    vp.append(svgEl('text', {x, y: 24, fill: 'var(--ink-3)', 'font-size': 11, 'font-weight': 700, 'letter-spacing': '0.06em'}, title.toUpperCase()));
+    vp.append(svgEl('text', {x, y: 39, fill: 'var(--ink-3)', 'font-size': 11}, sub));
+  };
+  colHdr(LEFT_X, 'Prose Sources & Folders', `${shownDocs.length} of ${proseDocs.length} documents`);
+  colHdr(MID_X - 24, 'Evidence & Role Boundary', `${links.length} cross-doc relation${links.length === 1 ? '' : 's'}`);
+  colHdr(RIGHT_X, 'Structured Tables & Joins', `${tableItems.length} SQLite table${tableItems.length === 1 ? '' : 's'} · ${TABLES.joins.length} join${TABLES.joins.length === 1 ? '' : 's'}`);
+
+  // Vertical subtle divider between Prose and Structured sides
+  vp.append(svgEl('line', {x1: RIGHT_X - 40, y1: 16, x2: RIGHT_X - 40, y2: H - 20, stroke: 'var(--border)', 'stroke-dasharray': '4 4'}));
+
+  // Folder containers
+  for (const fb of folderBoxes) {
+    vp.append(svgEl('rect', {
+      x: fb.x, y: fb.y, width: fb.w, height: fb.h, rx: 10,
+      fill: 'var(--surface-2)', stroke: 'var(--border)', 'stroke-width': 1
+    }));
+    vp.append(svgEl('text', {x: fb.x + 12, y: fb.y + 19, fill: 'var(--ink-2)', 'font-size': 11.5, 'font-weight': 650},
+      `${fb.folder} (${fb.count})`));
+  }
+
+  // Cross-document dependency arcs routed smoothly to the right of the prose column
+  const edgeLayer = svgEl('g');
+  links.slice(0, 60).forEach((l, idx) => {
+    const a = docPos.get(l.src_path), b = docPos.get(l.dst_path);
+    if (!a || !b) return;
+    const srcVis = isPathVisible(l.src_path, rs);
+    const dstVis = isPathVisible(l.dst_path, rs);
+    const blocked = rs && ((srcVis && !dstVis) || (!srcVis && dstVis));
+    const y1 = a.y + a.h * 0.5;
+    const y2 = b.y + b.h * 0.5;
+    const x1 = a.x + a.w;
+    const x2 = b.x + b.w;
+    const span = Math.abs(y2 - y1);
+    const arcX = x1 + 52 + Math.min(185, span * 0.34 + (idx % 6) * 20);
+    const d = `M ${x1} ${y1} C ${arcX} ${y1}, ${arcX} ${y2}, ${x2 + 2} ${y2}`;
+    const color = blocked ? '#e11d48' : (KIND_COLOR[l.kind] || '#64748b');
+    const arrId = blocked ? 'arr-rose' : (l.kind === 'eccezione_deroga' ? 'arr-rose' : l.kind === 'riferimento_esplicito' ? 'arr-emerald' : l.kind === 'prerequisito_vincolo' ? 'arr-amber' : 'arr-indigo');
+    const path = svgEl('path', {
+      d,
+      class: 'topo-edge',
+      stroke: color,
+      'stroke-width': blocked ? 2 : (l.origin === 'explicit' ? 2.2 : l.origin === 'stated' ? 1.8 : 1.35),
+      'stroke-dasharray': blocked ? '6 4' : (l.origin === 'heuristic' ? '3 3' : ''),
+      opacity: blocked ? 0.9 : 0.72,
+      'marker-end': `url(#${arrId})`,
+    });
+    path.addEventListener('click', () => selectItem('doc_link', {...l, blocked}));
+    edgeLayer.append(path);
+
+    // Label pill at curve apex
+    const mx = 0.125 * x1 + 0.375 * arcX + 0.375 * arcX + 0.125 * x2;
+    const my = (y1 + y2) / 2;
+    const tag = blocked ? `BLOCKED · ${l.count}` : `${KIND_LABEL[l.kind] || l.kind} ×${l.count}`;
+    const pw = Math.max(66, tag.length * 6.3 + 12);
+    const pill = svgEl('g', {class: 'topo-node'});
+    pill.append(svgEl('rect', {
+      x: mx - pw / 2, y: my - 9, width: pw, height: 18, rx: 9,
+      fill: blocked ? 'var(--rose-bg)' : 'var(--surface)',
+      stroke: color, 'stroke-width': 1
+    }));
+    pill.append(svgEl('text', {
+      x: mx, y: my + 3.5, 'text-anchor': 'middle',
+      fill: color, 'font-size': 10, 'font-weight': 650
+    }, tag));
+    pill.addEventListener('click', () => selectItem('doc_link', {...l, blocked}));
+    edgeLayer.append(pill);
+  });
+  vp.append(edgeLayer);
+
+  // Prose Document Cards
+  for (const pos of docPos.values()) {
+    const d = pos.doc;
+    const vis = isPathVisible(d.path, rs);
+    const isSel = state.selectedItem && state.selectedItem.kind === 'source' && state.selectedItem.data.path === d.path;
+    const g = svgEl('g', {class: 'topo-node' + (isSel ? ' selected' : ''), opacity: vis ? 1 : 0.62});
+    g.append(svgEl('rect', {
+      class: 'card-bg', x: pos.x, y: pos.y, width: pos.w, height: pos.h, rx: 8,
+      fill: vis ? 'var(--surface)' : 'var(--rose-bg)',
+      stroke: isSel ? 'var(--accent)' : (vis ? 'var(--border-strong)' : 'var(--rose)'),
+      'stroke-width': isSel ? 2 : 1,
+      'stroke-dasharray': vis ? '' : '4 3',
+    }));
+    g.append(svgEl('rect', {
+      x: pos.x, y: pos.y, width: 4, height: pos.h, rx: 2,
+      fill: vis ? (d.status === 'skipped_twin' ? 'var(--accent)' : 'var(--emerald)') : 'var(--rose)'
+    }));
+    const title = d.name.length > 33 ? d.name.slice(0, 32) + '…' : d.name;
+    g.append(svgEl('text', {x: pos.x + 13, y: pos.y + 20, fill: 'var(--ink)', 'font-size': 12.5, 'font-weight': 600}, title));
+    const sub = vis
+      ? `${fmtInt(d.passages)} pass. · ${fmtInt(d.words)} w · ${d.outgoing}→ ${d.incoming}←`
+      : `SEGREGATED BY ${rs.role.name.toUpperCase()}`;
+    g.append(svgEl('text', {x: pos.x + 13, y: pos.y + 38, fill: vis ? 'var(--ink-3)' : 'var(--rose)', 'font-size': 10.8, 'font-weight': vis ? 450 : 650}, sub));
+    g.addEventListener('click', () => selectItem('source', d));
+    vp.append(g);
+  }
+
+  // Table Join Connectors (routed smoothly on the right of the table cards)
+  TABLES.joins.forEach((j, idx) => {
+    const a = tabPos.get(j.left_table), b = tabPos.get(j.right_table);
+    if (!a || !b) return;
+    const visA = isTableVisible(j.left_table, rs), visB = isTableVisible(j.right_table, rs);
+    const blocked = rs && (visA !== visB);
+    const x1 = a.x + a.w, y1 = a.y + a.h * 0.5;
+    const x2 = b.x + b.w, y2 = b.y + b.h * 0.5;
+    const arcX = x1 + 52 + idx * 24;
+    const color = blocked ? '#e11d48' : '#0d9488';
+    const path = svgEl('path', {
+      d: `M ${x1} ${y1} C ${arcX} ${y1}, ${arcX} ${y2}, ${x2 + 2} ${y2}`,
+      class: 'topo-edge', stroke: color, 'stroke-width': 2,
+      'stroke-dasharray': blocked ? '6 4' : '', 'marker-end': blocked ? 'url(#arr-rose)' : 'url(#arr-teal)'
+    });
+    path.addEventListener('click', () => selectItem('join', {...j, blocked}));
+    vp.append(path);
+    const my = (y1 + y2) / 2;
+    const lbl = blocked ? 'JOIN BLOCKED' : `${j.cardinality.replace('_to_', ':').replace('one', '1').replace('many', 'N')} · ${Math.round(j.overlap * 100)}%`;
+    const pw = Math.max(72, lbl.length * 6.5 + 12);
+    const g = svgEl('g', {class: 'topo-node'});
+    g.append(svgEl('rect', {
+      x: arcX - pw * 0.45, y: my - 9, width: pw, height: 18, rx: 9,
+      fill: blocked ? 'var(--rose-bg)' : 'var(--teal-bg)', stroke: color, 'stroke-width': 1
+    }));
+    g.append(svgEl('text', {
+      x: arcX - pw * 0.45 + pw / 2, y: my + 3.5, 'text-anchor': 'middle',
+      fill: color, 'font-size': 10, 'font-weight': 650
+    }, lbl));
+    g.addEventListener('click', () => selectItem('join', {...j, blocked}));
+    vp.append(g);
+  });
+
+  // Table Cards
+  for (const pos of tabPos.values()) {
+    const t = pos.table;
+    const vis = isTableVisible(t.name, rs);
+    const isSel = state.selectedItem && state.selectedItem.kind === 'table' && state.selectedItem.data.name === t.name;
+    const g = svgEl('g', {class: 'topo-node' + (isSel ? ' selected' : ''), opacity: vis ? 1 : 0.62});
+    g.append(svgEl('rect', {
+      class: 'card-bg', x: pos.x, y: pos.y, width: pos.w, height: pos.h, rx: 9,
+      fill: vis ? 'var(--surface)' : 'var(--rose-bg)',
+      stroke: isSel ? 'var(--teal)' : (vis ? 'var(--teal-border)' : 'var(--rose)'),
+      'stroke-width': isSel ? 2 : 1.2,
+      'stroke-dasharray': vis ? '' : '4 3',
+    }));
+    g.append(svgEl('rect', {x: pos.x, y: pos.y, width: 5, height: pos.h, rx: 2, fill: vis ? 'var(--teal)' : 'var(--rose)'}));
+    g.append(svgEl('text', {x: pos.x + 14, y: pos.y + 22, fill: 'var(--ink)', 'font-size': 13, 'font-weight': 650, 'font-family': 'var(--mono)'}, t.name));
+    g.append(svgEl('text', {x: pos.x + 14, y: pos.y + 40, fill: 'var(--ink-2)', 'font-size': 11.5},
+      `${fmtInt(t.rows)} rows · ${t.cols} cols` + (t.fts ? ' · FTS5' : '')));
+    const keyTxt = vis
+      ? (t.keys.length ? 'PK: ' + t.keys.slice(0, 3).join(', ') : t.source_path)
+      : `HIDDEN FOR ${rs.role.name.toUpperCase()}`;
+    g.append(svgEl('text', {x: pos.x + 14, y: pos.y + 56, fill: vis ? 'var(--ink-3)' : 'var(--rose)', 'font-size': 10.5, 'font-weight': vis ? 450 : 650},
+      keyTxt.length > 38 ? keyTxt.slice(0, 37) + '…' : keyTxt));
+    g.addEventListener('click', () => selectItem('table', t));
+    vp.append(g);
+  }
+
+  if (!shownDocs.length && !tableItems.length) {
+    vp.append(svgEl('text', {x: 40, y: 120, fill: 'var(--ink-3)', 'font-size': 13}, 'No sources or tables match the active filter.'));
+  }
+
+  // Pan & Zoom controls
+  const stage = el('div', {class: 'topo-stage'}, svg);
+  const applyTransform = () => {
+    vp.setAttribute('transform', `translate(${state.topo.x} ${state.topo.y}) scale(${state.topo.scale})`);
+  };
+  applyTransform();
+  let drag = null;
+  stage.addEventListener('pointerdown', ev => {
+    if (ev.target.closest('.topo-node,.topo-edge')) return;
+    drag = {sx: ev.clientX, sy: ev.clientY, x: state.topo.x, y: state.topo.y};
+    stage.classList.add('dragging');
+    stage.setPointerCapture(ev.pointerId);
+  });
+  stage.addEventListener('pointermove', ev => {
+    if (!drag) return;
+    state.topo.x = drag.x + (ev.clientX - drag.sx);
+    state.topo.y = drag.y + (ev.clientY - drag.sy);
+    applyTransform();
+  });
+  stage.addEventListener('pointerup', () => { drag = null; stage.classList.remove('dragging'); });
+  stage.addEventListener('wheel', ev => {
+    ev.preventDefault();
+    const factor = ev.deltaY > 0 ? 0.9 : 1.1;
+    state.topo.scale = Math.max(0.45, Math.min(2.4, state.topo.scale * factor));
+    applyTransform();
+  }, {passive: false});
+
+  const hud = el('div', {class: 'topo-hud'},
+    el('button', {class: 'btn sm', type: 'button', text: '+', onclick: () => { state.topo.scale = Math.min(2.4, state.topo.scale * 1.15); applyTransform(); }}),
+    el('button', {class: 'btn sm', type: 'button', text: '−', onclick: () => { state.topo.scale = Math.max(0.45, state.topo.scale * 0.87); applyTransform(); }}),
+    el('button', {class: 'btn sm', type: 'button', text: 'Reset view', onclick: () => { state.topo = {x: 0, y: 0, scale: 1}; applyTransform(); }})
+  );
+
+  const legend = el('div', {class: 'topo-legend'},
+    el('span', {}, el('i', {class: 'dot', style: 'background:var(--emerald)'}), 'Visible prose'),
+    el('span', {}, el('i', {class: 'dot', style: 'background:var(--teal)'}), 'SQLite table / inferred join'),
+    el('span', {}, el('i', {class: 'dot', style: 'background:var(--indigo,#4f46e5)'}), 'Solid = explicit/stated · Dashed = heuristic candidate'),
+    rs ? el('span', {style: 'color:var(--rose);font-weight:600'}, el('i', {class: 'dot', style: 'background:var(--rose)'}), `Rose dashed = blocked by "${rs.role.name}"`) : null
+  );
+
+  root.append(el('div', {class: 'topo-wrap'}, hud, stage, legend));
+  if (proseDocs.length > MAX_DOCS) {
+    root.append(el('div', {class: 'callout'}, `Showing first ${MAX_DOCS} of ${proseDocs.length} prose documents in diagram. Use Search or switch to "Cross-Doc Links" / "Section & Passage Tree" for the complete list.`));
+  }
+}
+
+function renderLinkMatrix(root, rs) {
+  const q = state.search;
+  const rows = GOV.doc_links.filter(l => {
+    if (state.archKind !== 'all' && l.kind !== state.archKind) return false;
+    const vis = isPathVisible(l.src_path, rs) && isPathVisible(l.dst_path, rs);
+    if (rs && !state.showSegregated && !vis) return false;
+    if (q && !(l.src_path + ' ' + l.dst_path + ' ' + l.anchor + ' ' + l.sample_cue + ' ' + l.kind).toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const tbody = el('tbody');
+  for (const l of rows) {
+    const srcVis = isPathVisible(l.src_path, rs), dstVis = isPathVisible(l.dst_path, rs);
+    const blocked = rs && (srcVis !== dstVis);
+    const hidden = rs && !srcVis && !dstVis;
+    tbody.append(el('tr', {
+      class: blocked || hidden ? 'segregated' : '',
+      onclick: () => selectItem('doc_link', {...l, blocked})
+    },
+      el('td', {class: 'path-cell'}, l.src_path),
+      el('td', {class: 'path-cell'}, l.dst_path),
+      el('td', {}, el('span', {class: 'badge ' + (l.kind === 'eccezione_deroga' ? 'danger' : 'accent'), text: KIND_LABEL[l.kind] || l.kind})),
+      el('td', {}, el('span', {class: 'badge ' + (l.origin === 'explicit' ? 'ok' : l.origin === 'stated' ? 'tabular' : 'warn'), text: l.origin})),
+      el('td', {class: 'right num'}, fmtInt(l.count)),
+      el('td', {class: 'sub-cell'}, l.sample_anchor || l.sample_cue),
+      rs ? el('td', {}, el('span', {class: 'badge ' + (blocked ? 'blocked' : hidden ? 'warn' : 'visible'), text: blocked ? 'Blocked' : hidden ? 'Hidden' : 'Allowed'})) : null
+    ));
+  }
+
+  root.append(el('div', {class: 'panel'},
+    el('div', {class: 'panel-head'}, el('h2', {text: `Cross-Document Dependency Candidates (${rows.length})`})),
+    rows.length
+      ? el('div', {class: 'table-wrap'}, el('table', {class: 'data'},
+          el('thead', {}, el('tr', {},
+            el('th', {text: 'Source'}), el('th', {text: 'Target'}), el('th', {text: 'Kind'}),
+            el('th', {text: 'Origin'}), el('th', {class: 'right', text: 'Edges'}), el('th', {text: 'Anchor / Cue'}),
+            rs ? el('th', {text: 'Role Boundary'}) : null
+          )),
+          tbody
+        ))
+      : el('div', {class: 'empty-state'}, el('strong', {text: 'No cross-document links in this view'}), 'Automatic cross-document candidates appear after running `update` or `graph --rebuild`.')
+  ));
+}
+
+function renderSectionExplorer(root, rs) {
+  const levelSel = el('div', {class: 'seg'},
+    ...[['macro', 'Sections'], ['micro', 'Passages & Notes']].map(([id, lbl]) =>
+      el('button', {type: 'button', class: state.explorerLevel === id ? 'active' : '', text: lbl,
+        onclick: () => { state.explorerLevel = id; renderMain(); }})
+    )
+  );
+  const bag = DATA[state.explorerLevel] || {nodes: [], edges: []};
+  const q = state.search;
+  const items = bag.nodes.filter(n => n.type !== 'folder' && n.type !== 'document').filter(n => {
+    if (rs) {
+      if (n.type === 'note' && !rs.visNotes.has(Number(String(n.id).replace('note-', '')))) return false;
+      if (n.type !== 'note' && !isPathVisible(n.path, rs)) return false;
+    }
+    if (q && !(n.label + ' ' + n.path + ' ' + n.id).toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const deg = new Map();
+  for (const e of bag.edges) {
+    if (e.kind === 'struttura') continue;
+    deg.set(e.source, (deg.get(e.source) || 0) + 1);
+    deg.set(e.target, (deg.get(e.target) || 0) + 1);
+  }
+  const tbody = el('tbody');
+  for (const n of items.slice(0, 250)) {
+    tbody.append(el('tr', {onclick: () => selectItem('graph_node', {node: n, level: state.explorerLevel})},
+      el('td', {class: 'path-cell'}, n.label),
+      el('td', {class: 'sub-cell'}, n.path + (n.line ? ':' + n.line : '')),
+      el('td', {}, el('span', {class: 'badge ' + (n.type === 'note' ? 'violet' : 'accent'), text: n.type})),
+      el('td', {class: 'right num'}, fmtInt(deg.get(n.id) || 0)),
+      el('td', {class: 'mono muted'}, n.id)
+    ));
+  }
+  root.append(el('div', {class: 'panel'},
+    el('div', {class: 'panel-head'},
+      el('h2', {text: `${state.explorerLevel === 'macro' ? 'Sections' : 'Passages & Notes'} (${items.length}${items.length > 250 ? ', showing 250' : ''})`}),
+      levelSel
+    ),
+    items.length
+      ? el('div', {class: 'table-wrap'}, el('table', {class: 'data'},
+          el('thead', {}, el('tr', {},
+            el('th', {text: 'Title / Context'}), el('th', {text: 'Source'}), el('th', {text: 'Kind'}),
+            el('th', {class: 'right', text: 'Links'}), el('th', {text: 'Ref'})
+          )), tbody))
+      : el('div', {class: 'empty-state'}, el('strong', {text: 'No matching sections or passages'}))
+  ));
+}
+
+/* ==================== VIEW 3: TABULAR DATA CATALOG ==================== */
+function renderTables(root) {
+  const rs = roleSets();
+  root.append(el('div', {class: 'view-head'},
+    el('div', {},
+      el('h1', {text: 'Structured Tabular Data Catalog'}),
+      el('p', {text: 'CSV/TSV/XLSX files routed directly to SQLite with typed column profiling, FTS5 search and inferred joins.'})
+    )
+  ));
+
+  const visibleList = TABLES.items.filter(t => !rs || state.showSegregated || isTableVisible(t.name, rs));
+  if (!visibleList.length) {
+    root.append(el('div', {class: 'panel'},
+      el('div', {class: 'empty-state'},
+        el('strong', {text: 'No tabular tables in this view'}),
+        'Structured CSV, TSV, or XLSX files above the tabular threshold (>200 rows or >100 KB) appear here automatically.'
+      )
+    ));
+    return;
+  }
+
+  if (!visibleList.some(t => t.name === state.selectedTable)) {
+    state.selectedTable = visibleList[0].name;
+  }
+
+  const cards = el('div', {class: 'tab-cards'});
+  for (const t of visibleList) {
+    const vis = isTableVisible(t.name, rs);
+    cards.append(el('button', {
+      type: 'button',
+      class: 'tab-card' + (state.selectedTable === t.name ? ' active' : '') + (!vis ? ' segregated' : ''),
+      onclick: () => { state.selectedTable = t.name; selectItem('table', t); renderMain(); }
+    },
+      el('div', {style: 'display:flex;justify-content:space-between;align-items:center;gap:6px'},
+        el('strong', {class: 'mono', style: 'font-size:13px', text: t.name}),
+        vis ? el('span', {class: 'badge tabular', text: t.fts ? 'SQLite + FTS5' : 'SQLite'})
+            : el('span', {class: 'badge blocked', text: 'Segregated'})
+      ),
+      el('div', {class: 'num', style: 'font-size:18px;font-weight:700'}, fmtInt(t.rows) + ' rows'),
+      el('div', {class: 'sub-cell'}, `${t.cols} columns · ${t.source_path}`),
+      t.keys.length ? el('div', {class: 'sub-cell mono'}, 'PK: ' + t.keys.join(', ')) : null
+    ));
+  }
+  root.append(cards);
+
+  const cur = visibleList.find(t => t.name === state.selectedTable);
+  if (!cur) return;
+  const curVis = isTableVisible(cur.name, rs);
+
+  // Joins involving this table
+  const relJoins = TABLES.joins.filter(j => j.left_table === cur.name || j.right_table === cur.name);
+  if (relJoins.length) {
+    const jStrip = el('div', {class: 'panel'},
+      el('div', {class: 'panel-head'}, el('h2', {text: `Candidate Joins for "${cur.name}" (${relJoins.length})`})),
+      el('div', {class: 'panel-body', style: 'display:flex;gap:10px;flex-wrap:wrap'},
+        ...relJoins.map(j => {
+          const blocked = rs && (isTableVisible(j.left_table, rs) !== isTableVisible(j.right_table, rs));
+          return el('div', {
+            class: 'edge-card' + (blocked ? ' blocked-card' : ''),
+            style: 'margin:0;flex:1;min-width:240px',
+            onclick: () => selectItem('join', {...j, blocked})
+          },
+            el('div', {style: 'display:flex;justify-content:space-between;gap:8px;align-items:center'},
+              el('span', {class: 'mono', style: 'font-weight:650', text: `${j.left_table}.${j.left_col} = ${j.right_table}.${j.right_col}`}),
+              el('span', {class: 'badge ' + (blocked ? 'blocked' : 'tabular'), text: blocked ? 'Blocked by role' : `${j.cardinality} · ${Math.round(j.overlap * 100)}%`})
+            ),
+            el('p', {text: `Origin: ${j.origin} (verified key overlap)`})
+          );
+        })
+      )
+    );
+    root.append(jStrip);
+  }
+
+  // Column Profile Table
+  const q = state.search;
+  const cols = cur.columns.filter(c => !q || (c.name + ' ' + c.type).toLowerCase().includes(q));
+  const tbody = el('tbody');
+  for (const c of cols) {
+    const distinctStr = c.distinct_exact === false ? `>${fmtInt(c.distinct)}` : fmtInt(c.distinct);
+    let statsCell;
+    if (c.min_val !== null && c.min_val !== undefined) {
+      statsCell = el('div', {},
+        el('div', {class: 'mono num', text: `${c.min_val} … ${c.max_val}`}),
+        c.avg_val !== null && c.avg_val !== undefined ? el('div', {class: 'sub-cell num', text: `avg ${c.avg_val}`}) : null,
+        c.non_numeric_rows > 0 ? el('span', {class: 'badge warn', style: 'margin-top:3px', text: `${fmtInt(c.non_numeric_rows)} non-numeric`}) : null
+      );
+    } else {
+      statsCell = el('span', {class: 'muted', text: '—'});
+    }
+
+    let distCell;
+    if (c.top_values && c.top_values.length) {
+      const maxC = Math.max(1, ...c.top_values.map(v => v[1] || 0));
+      const bl = el('div', {class: 'bar-list'});
+      for (const [val, cnt] of c.top_values.slice(0, 5)) {
+        const pct = Math.max(4, Math.round((cnt / maxC) * 100));
+        bl.append(el('div', {class: 'bar-row'},
+          el('span', {class: 'bar-lbl', title: String(val), text: String(val)}),
+          el('div', {class: 'bar-track'}, el('div', {class: 'bar-fill', style: `width:${pct}%`})),
+          el('span', {class: 'right num muted', text: fmtInt(cnt)})
+        ));
+      }
+      distCell = bl;
+    } else {
+      distCell = el('span', {class: 'muted', text: c.fts_weight >= 4 ? 'High-signal FTS text' : (c.fts_weight > 0 ? 'Indexed FTS text' : 'High cardinality')});
+    }
+
+    tbody.append(el('tr', {onclick: () => selectItem('table', cur)},
+      el('td', {},
+        el('div', {class: 'mono', style: 'font-weight:650', text: c.name}),
+        cur.keys.includes(c.name) ? el('span', {class: 'badge accent', style: 'margin-top:3px', text: 'Key'}) : null
+      ),
+      el('td', {}, el('span', {class: 'badge', text: c.type})),
+      el('td', {class: 'right num'}, distinctStr),
+      el('td', {class: 'right num'}, fmtInt(c.nulls)),
+      el('td', {}, statsCell),
+      el('td', {}, distCell)
+    ));
+  }
+
+  root.append(el('div', {class: 'panel'},
+    el('div', {class: 'panel-head'},
+      el('div', {},
+        el('h2', {text: `Schema & Column Profile: ${cur.name}`}),
+        el('div', {class: 'sub-cell mono', text: `${cur.source_path} · sha256 ${cur.sha256 || '—'}`})
+      ),
+      !curVis ? el('span', {class: 'badge blocked', text: `Hidden for role "${rs.role.name}"`}) : null
+    ),
+    el('div', {class: 'table-wrap'}, el('table', {class: 'data'},
+      el('thead', {}, el('tr', {},
+        el('th', {text: 'Column'}), el('th', {text: 'Type'}), el('th', {class: 'right', text: 'Distinct'}),
+        el('th', {class: 'right', text: 'Nulls'}), el('th', {text: 'Numeric Stats'}), el('th', {text: 'Distribution / Top Values'})
+      )),
+      tbody
+    ))
+  ));
+}
+
+/* ==================== VIEW 4: ROLE SECURITY AUDIT ==================== */
+function renderGovernance(root) {
+  root.append(el('div', {class: 'view-head'},
+    el('div', {},
+      el('h1', {text: 'Role-Based Visibility & Security Audit'}),
+      el('p', {text: 'Engine-enforced access boundaries across sources, tables, joins, cross-file dependencies, guides and memory.'})
+    )
+  ));
+
+  if (ACTIVE_EXPORT_ROLE) {
+    root.append(el('div', {class: 'callout ok'},
+      el('div', {},
+        el('strong', {text: `Physically Filtered Bundle · Role "${ACTIVE_EXPORT_ROLE.name}"`}),
+        el('div', {style: 'margin-top:4px', text: `Preset: ${ACTIVE_EXPORT_ROLE.preset} · Permission: ${ACTIVE_EXPORT_ROLE.permission}. ${ACTIVE_EXPORT_ROLE.description}`}),
+        el('div', {class: 'sub-cell', style: 'margin-top:6px', text: 'All excluded sources, hidden tables, cross-boundary dependency edges, restricted notes and other role configurations were physically omitted during export.'})
+      )
+    ));
+    return;
+  }
+
+  if (!ROLES.length) {
+    root.append(el('div', {class: 'panel'},
+      el('div', {class: 'panel-body'},
+        el('div', {class: 'callout accent'},
+          el('div', {},
+            el('strong', {text: 'No consultation roles configured yet'}),
+            el('p', {style: 'margin:6px 0 8px', text: 'This workspace currently runs in single-owner admin mode. Define roles when external users or teams consult the same knowledge base with different visibility boundaries.'}),
+            cmdBox('python atlas.py role init customer --preset external --exclude "internal/**" --author "Owner"')
+          )
+        )
+      )
+    ));
+    return;
+  }
+
+  // Comparison Table across all roles
+  const tbody = el('tbody');
+  for (const r of ROLES) {
+    const isSel = state.selectedRoleAudit === r.name;
+    const exp = r.exposure || {};
+    const expPill = (lbl, val) => el('span', {
+      class: 'badge ' + (val === true ? 'ok' : val === 'visible_only' ? 'accent' : 'warn'),
+      text: `${lbl}: ${val === true ? 'all' : val === false ? 'off' : val}`
+    });
+    tbody.append(el('tr', {
+      class: isSel ? 'selected' : '',
+      onclick: () => { state.selectedRoleAudit = r.name; renderMain(); }
+    },
+      el('td', {}, el('strong', {text: r.name}), el('div', {class: 'sub-cell', text: r.preset})),
+      el('td', {}, el('span', {class: 'badge ' + (r.permission === 'readonly' ? 'accent' : 'warn'), text: r.permission})),
+      el('td', {class: 'right num'}, `${r.visible_paths.length} / ${r.hidden_paths.length}`),
+      el('td', {class: 'right num'}, `${r.visible_tables.length} / ${r.hidden_tables.length}`),
+      el('td', {class: 'right num'}, r.blocked_edges_count
+        ? el('span', {class: 'badge blocked', text: fmtInt(r.blocked_edges_count)})
+        : el('span', {class: 'muted', text: '0'})),
+      el('td', {}, el('div', {class: 'chips'},
+        expPill('notes', exp.notes), expPill('guides', exp.workspace_guides), expPill('events', exp.events)
+      )),
+      el('td', {class: 'right'}, el('button', {
+        class: 'btn sm' + (state.roleName === r.name ? ' primary' : ''),
+        type: 'button',
+        text: state.roleName === r.name ? 'Active view' : 'Preview view',
+        onclick: ev => {
+          ev.stopPropagation();
+          state.roleName = state.roleName === r.name ? '' : r.name;
+          const sel = $('role-select');
+          if (sel) { sel.value = state.roleName; sel.classList.toggle('active-role', Boolean(state.roleName)); }
+          renderAll();
+        }
+      }))
+    ));
+  }
+
+  root.append(el('div', {class: 'panel'},
+    el('div', {class: 'panel-head'}, el('h2', {text: `Configured Roles (${ROLES.length})`})),
+    el('div', {class: 'table-wrap'}, el('table', {class: 'data'},
+      el('thead', {}, el('tr', {},
+        el('th', {text: 'Role'}), el('th', {text: 'Permission'}), el('th', {class: 'right', text: 'Sources (Vis/Hid)'}),
+        el('th', {class: 'right', text: 'Tables (Vis/Hid)'}), el('th', {class: 'right', text: 'Blocked Leaks'}),
+        el('th', {text: 'Exposure Policy'}), el('th', {class: 'right', text: 'Perspective'})
+      )),
+      tbody
+    ))
+  ));
+
+  const cur = ROLES.find(r => r.name === state.selectedRoleAudit) || ROLES[0];
+  if (!cur) return;
+
+  const detGrid = el('div', {class: 'grid-2'},
+    el('div', {class: 'panel'},
+      el('div', {class: 'panel-head'}, el('h2', {text: `Visibility Rules · ${cur.name}`})),
+      el('div', {class: 'panel-body', style: 'display:flex;flex-direction:column;gap:8px'},
+        el('div', {}, el('div', {class: 'sub-cell', text: 'Include globs'}), el('div', {class: 'mono', text: (cur.visibility.include || []).join(', ') || '**'})),
+        el('div', {}, el('div', {class: 'sub-cell', text: 'Exclude globs'}), el('div', {class: 'mono', style: 'color:var(--rose)', text: (cur.visibility.exclude || []).join(', ') || '(none)'})),
+        el('div', {}, el('div', {class: 'sub-cell', text: 'Exclude tables'}), el('div', {class: 'mono', style: 'color:var(--rose)', text: (cur.visibility.exclude_tables || []).join(', ') || '(none)'})),
+        cur.guidance && cur.guidance.voice ? el('div', {}, el('div', {class: 'sub-cell', text: 'Role voice'}), el('div', {text: cur.guidance.voice})) : null,
+        el('div', {style: 'margin-top:4px'},
+          cmdBox(`python atlas.py role preview ${cur.name}`),
+          cmdBox(`python atlas.py export --role ${cur.name} --output ./export-${cur.name}`)
+        )
+      )
+    ),
+    el('div', {class: 'panel'},
+      el('div', {class: 'panel-head'}, el('h2', {text: `Segregated Sources (${cur.hidden_paths.length})`})),
+      el('div', {class: 'panel-body'},
+        cur.hidden_paths.length
+          ? el('div', {style: 'display:flex;flex-direction:column;gap:5px'},
+              ...cur.hidden_paths.slice(0, 20).map(p => el('div', {class: 'mono', style: 'font-size:12px;color:var(--rose)', text: '× ' + p})),
+              cur.hidden_paths.length > 20 ? el('div', {class: 'sub-cell', text: `+${cur.hidden_paths.length - 20} more`}) : null
+            )
+          : el('div', {class: 'muted', text: 'No sources segregated by this role.'})
+      )
+    )
+  );
+  root.append(detGrid);
+
+  // Blocked cross-boundary edges table
+  const bEdges = cur.blocked_edges || [];
+  const bBody = el('tbody');
+  for (const e of bEdges) {
+    bBody.append(el('tr', {},
+      el('td', {class: 'mono'}, `${e.src_path}:${e.src_line}`),
+      el('td', {}, el('span', {class: 'badge blocked', text: `${KIND_LABEL[e.kind] || e.kind} / ${e.origin}`})),
+      el('td', {class: 'mono', style: 'color:var(--rose)'}, `${e.dst_path}:${e.dst_line}`),
+      el('td', {class: 'sub-cell'}, e.anchor || '—')
+    ));
+  }
+  root.append(el('div', {class: 'panel'},
+    el('div', {class: 'panel-head'},
+      el('h2', {text: `Prevented Cross-Boundary Dependency Leaks (${cur.blocked_edges_count})`}),
+      el('span', {class: 'badge ' + (cur.blocked_edges_count ? 'blocked' : 'ok'), text: cur.blocked_edges_count ? 'Stripped before limit & omitted count' : 'No cross-boundary edges'})
+    ),
+    bEdges.length
+      ? el('div', {class: 'table-wrap'}, el('table', {class: 'data'},
+          el('thead', {}, el('tr', {},
+            el('th', {text: 'Visible Source'}), el('th', {text: 'Blocked Edge'}), el('th', {text: 'Hidden Destination'}), el('th', {text: 'Anchor'})
+          )), bBody))
+      : el('div', {class: 'panel-body muted', text: 'Zero dependency edges cross from visible sources to hidden sources for this role.'})
+  ));
+}
+
+/* ==================== RIGHT EVIDENCE INSPECTOR ==================== */
+function selectItem(kind, data) {
+  state.selectedItem = {kind, data};
+  renderInspector();
+  // Highlight selection without resetting scroll if in overview
+}
+
+function renderInspector() {
+  const pane = $('inspector');
+  pane.replaceChildren();
+  const rs = roleSets();
+  const item = state.selectedItem;
+
+  if (!item) {
+    pane.append(
+      el('div', {class: 'insp-head'}, el('h2', {text: 'Evidence Inspector'})),
+      el('div', {class: 'insp-body'},
+        el('p', {class: 'sec', style: 'margin:0', text: 'Select any source file, cross-document edge, table, join or note to inspect its SHA-256 fingerprint, role visibility, connected evidence and reproducible CLI commands.'}),
+        el('div', {class: 'insp-sec'},
+          el('h3', {text: 'Quick Verification Commands'}),
+          cmdBox('python atlas.py overview'),
+          cmdBox('python atlas.py status --json'),
+          TABLES.items.length ? cmdBox('python atlas.py table list') : null
+        )
+      ),
+      el('div', {class: 'insp-foot', text: DATA.notice || 'Offline evidence snapshot.'})
+    );
+    return;
+  }
+
+  const head = el('div', {class: 'insp-head'});
+  const body = el('div', {class: 'insp-body'});
+  const closeBtn = el('button', {class: 'btn sm', type: 'button', text: 'Clear', onclick: () => { state.selectedItem = null; renderInspector(); }});
+
+  if (item.kind === 'source') {
+    const s = item.data;
+    const vis = isPathVisible(s.path, rs);
+    const sm = STATUS_META[s.status] || {label: s.status, cls: 'danger'};
+    head.append(el('div', {}, el('h2', {text: s.name}), el('div', {class: 'sub-cell mono', text: s.path})), closeBtn);
+
+    body.append(el('div', {class: 'chips'},
+      el('span', {class: 'badge ' + sm.cls, text: sm.label}),
+      el('span', {class: 'badge', text: s.folder}),
+      rs ? el('span', {class: 'badge ' + (vis ? 'visible' : 'blocked'), text: vis ? `Visible to ${rs.role.name}` : `Segregated from ${rs.role.name}`}) : null
+    ));
+
+    body.append(el('div', {class: 'kv-grid'},
+      kvBox('Reference', s.ref),
+      kvBox('SHA-256', s.sha256 || '—'),
+      kvBox(s.status === 'tabular' ? 'Rows / Cols' : 'Passages / Words',
+            s.status === 'tabular' ? `${fmtInt(s.rows)} / ${s.cols}` : `${fmtInt(s.passages)} / ${fmtInt(s.words)}`),
+      kvBox('File Size', fmtBytes(s.size))
+    ));
+
+    if (s.warnings && s.warnings.length) {
+      body.append(el('div', {class: 'insp-sec'},
+        el('h3', {text: 'Extraction Notices'}),
+        ...s.warnings.map(w => el('div', {class: 'callout warn', style: 'margin-bottom:6px;padding:8px 10px', text: w}))
+      ));
+    }
+
+    body.append(el('div', {class: 'insp-sec'},
+      el('h3', {text: 'CLI Inspection'}),
+      cmdBox(s.command),
+      s.status === 'ok' ? cmdBox(`python atlas.py read ${s.ref}`) : null
+    ));
+
+    // Connected cross-document links
+    const rel = GOV.doc_links.filter(l => l.src_path === s.path || l.dst_path === s.path);
+    if (rel.length) {
+      const sec = el('div', {class: 'insp-sec'}, el('h3', {text: `Cross-Document Links (${rel.length})`}));
+      for (const l of rel.slice(0, 12)) {
+        const out = l.src_path === s.path;
+        const other = out ? l.dst_path : l.src_path;
+        const blocked = rs && (isPathVisible(l.src_path, rs) !== isPathVisible(l.dst_path, rs));
+        sec.append(el('div', {
+          class: 'edge-card' + (blocked ? ' blocked-card' : ''),
+          onclick: () => selectItem('doc_link', {...l, blocked})
+        },
+          el('div', {style: 'display:flex;justify-content:space-between;gap:6px'},
+            el('span', {class: 'badge ' + (blocked ? 'blocked' : 'accent'), text: (out ? '→ ' : '← ') + (KIND_LABEL[l.kind] || l.kind)}),
+            el('span', {class: 'sub-cell', text: `${l.origin} ×${l.count}`})
+          ),
+          el('div', {style: 'font-weight:600;margin-top:4px;word-break:break-word', text: other}),
+          l.sample_cue ? el('p', {text: l.sample_cue}) : null
+        ));
+      }
+      body.append(sec);
+    }
+  } else if (item.kind === 'doc_link') {
+    const l = item.data;
+    head.append(el('div', {}, el('h2', {text: `${KIND_LABEL[l.kind] || l.kind} Link`}), el('div', {class: 'sub-cell', text: `${l.origin} · ${l.count} passage edge${l.count === 1 ? '' : 's'}`})), closeBtn);
+    if (l.blocked) {
+      body.append(el('div', {class: 'callout danger'}, `Cross-boundary edge blocked for role "${state.roleName}". Never returned in search, consult, or dependencies.`));
+    }
+    body.append(el('div', {class: 'kv-grid'},
+      kvBox('Source', l.src_path),
+      kvBox('Target', l.dst_path),
+      kvBox('Anchor', l.sample_anchor || '—'),
+      kvBox('Top Score', String(l.top_score))
+    ));
+    if (l.sample_cue) {
+      body.append(el('div', {class: 'insp-sec'}, el('h3', {text: 'Cue Excerpt'}), el('div', {class: 'callout', text: l.sample_cue})));
+    }
+    body.append(el('div', {class: 'insp-sec'},
+      el('h3', {text: 'Verify Exact Passages'}),
+      cmdBox(`python atlas.py read ${l.sample_src_ref} ${l.sample_dst_ref}`)
+    ));
+  } else if (item.kind === 'table') {
+    const t = item.data;
+    const vis = isTableVisible(t.name, rs);
+    head.append(el('div', {}, el('h2', {class: 'mono', text: t.name}), el('div', {class: 'sub-cell', text: t.source_path})), closeBtn);
+    body.append(el('div', {class: 'chips'},
+      el('span', {class: 'badge tabular', text: t.fts ? 'SQLite + FTS5' : 'SQLite'}),
+      rs ? el('span', {class: 'badge ' + (vis ? 'visible' : 'blocked'), text: vis ? `Visible to ${rs.role.name}` : `Hidden for ${rs.role.name}`}) : null
+    ));
+    body.append(el('div', {class: 'kv-grid'},
+      kvBox('Rows', fmtInt(t.rows)),
+      kvBox('Columns', fmtInt(t.cols)),
+      kvBox('Primary Keys', t.keys.join(', ') || 'none'),
+      kvBox('SHA-256', t.sha256 || '—')
+    ));
+    body.append(el('div', {class: 'insp-sec'},
+      el('h3', {text: 'Exact SQLite Commands'}),
+      cmdBox(t.commands.schema),
+      cmdBox(t.commands.query),
+      cmdBox(t.commands.count)
+    ));
+  } else if (item.kind === 'join') {
+    const j = item.data;
+    head.append(el('div', {}, el('h2', {text: 'Inferred Table Join'}), el('div', {class: 'sub-cell mono', text: `${j.left_table} ↔ ${j.right_table}`})), closeBtn);
+    if (j.blocked) {
+      body.append(el('div', {class: 'callout danger'}, `Join crosses role boundary for "${state.roleName}" and is refused by the tabular engine.`));
+    }
+    body.append(el('div', {class: 'kv-grid'},
+      kvBox('Left Key', `${j.left_table}.${j.left_col}`),
+      kvBox('Right Key', `${j.right_table}.${j.right_col}`),
+      kvBox('Cardinality', j.cardinality),
+      kvBox('Key Overlap', Math.round(j.overlap * 100) + '%')
+    ));
+    body.append(el('div', {class: 'insp-sec'},
+      el('h3', {text: 'Run Joined Query'}),
+      cmdBox(`python atlas.py table query ${j.left_table} --join ${j.right_table} --limit 20`)
+    ));
+  } else if (item.kind === 'note') {
+    const n = item.data;
+    head.append(el('div', {}, el('h2', {text: `#${n.id} ${n.title}`}), el('div', {class: 'sub-cell', text: `${n.status} · by ${n.author}`})), closeBtn);
+    body.append(el('div', {class: 'callout'}, n.body_preview));
+    if (n.linked_paths && n.linked_paths.length) {
+      body.append(el('div', {class: 'insp-sec'},
+        el('h3', {text: 'Bound Sources'}),
+        ...n.linked_paths.map(p => el('div', {class: 'mono sub-cell', text: '• ' + p}))
+      ));
+    }
+    body.append(el('div', {class: 'insp-sec'}, el('h3', {text: 'Inspect Full Note'}), cmdBox(n.command)));
+  } else if (item.kind === 'graph_node') {
+    const n = item.data.node;
+    head.append(el('div', {}, el('h2', {text: n.label}), el('div', {class: 'sub-cell mono', text: `${n.path}:${n.line || 1}`})), closeBtn);
+    body.append(el('div', {class: 'kv-grid'},
+      kvBox('Reference', n.id),
+      kvBox('Type', n.type),
+      kvBox('Folder', n.folder),
+      kvBox('Line', String(n.line || 1))
+    ));
+    body.append(el('div', {class: 'insp-sec'}, el('h3', {text: 'Read Exact Passage'}), cmdBox(n.command)));
+  }
+
+  pane.append(head, body, el('div', {class: 'insp-foot', text: DATA.notice || 'Snapshot only; verify claims in source text.'}));
+}
+
+function kvBox(k, v) {
+  return el('div', {class: 'kv-box'}, el('div', {class: 'k', text: k}), el('div', {class: 'v mono', text: v}));
+}
+
+initTheme();
+initChrome();
+renderAll();
+</script>
+</body>
+</html>

@@ -15,6 +15,7 @@ workspace, use its `python atlas.py` launcher. For advanced existing Atlas layou
 | update | aggiorna | Reuse workspace configuration and rebuild graph |
 | consult | consulta | Search, read the matching sections, related evidence, guidance and tabular matches in one call |
 | table | tabella | List, inspect schema, query and count large CSV/TSV/XLSX tables in `tables.sqlite` |
+| role | ruolo | List, initialize, and dry-run consultation roles in `roles/*.toml` |
 | overview | panorama | The map of the collection; counts with their rows and what they were counted on |
 | study | studia | Reading under a lens: next unread passages, recording quoted facts, coverage |
 | insight | sintesi | Conclusions that cite facts, with contrary evidence and the owner's answer |
@@ -233,9 +234,34 @@ matches, the engine checks allowed items outside the filter and reports `outside
 when matches exist elsewhere. Observations can bind directly to a specific row with
 `annotate "..." --collega "table:NAME#KEY=VAL"`.
 
+## Consultation roles: role
+
+Roles are optional TOML policies in `WORKSPACE/roles/<name>.toml` controlling
+`permission` (`readonly` | `admin`), `[visibility]` globs (`include`, `exclude`,
+`exclude_tables`), `[exposure]` (`notes`, `precedents`, `readings`,
+`workspace_guides`, `allow_guides`, `events`) and `[guidance]` (`voice`, `rules_file`).
+Three presets are provided: `external`, `team` and `admin`.
+
+```sh
+python atlas.py role list --workspace workspaces/main
+python atlas.py role init customer --preset external --exclude "internal/**" --exclude-table margins --voice "Polite customer support." --author "Owner" --workspace workspaces/main
+python atlas.py role preview customer --workspace workspaces/main
+python atlas.py consult "return policy" --role customer --workspace workspaces/main
+python atlas.py export --role customer --output ./customer-bundle --workspace workspaces/main
+python atlas.py serve --role customer --workspace workspaces/main
+```
+
+Creating a role requires a human `--author` (never `"agent"`). Under an active
+`readonly` role, all mutating commands are blocked; hidden paths, tables, joins,
+notes and readings return a uniform `Not found` error, cross-boundary dependency
+edges are filtered before `limit` and `omitted` counts, and `export --role NAME --output DIR`
+writes a physically filtered HTML/JSON/Obsidian bundle with hidden sources omitted.
+
 ## MCP
 
-`serve` reads JSON-RPC from stdin and writes to stdout. Example host entry:
+`serve` reads JSON-RPC from stdin and writes to stdout. Pass `--role NAME` to bind
+an MCP server session immutably to a role (omitting disallowed tools and resources
+from `tools/list`, `resources/list`, `tools/call` and `resources/read`). Example host entry:
 
 ```json
 {"mcpServers": {"synapse-kb": {"command": "python",

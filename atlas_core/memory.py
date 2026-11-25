@@ -247,20 +247,24 @@ def add_note(index: Path, body, title='Observation', sources=(), targets=(),
             'warning': 'Candidate links; read the note and original sources. No match is possible.'}
 
 
-def notes(index, note_id=None):
+def notes(index, note_id=None, role=None):
     with connect(index) as db:
         if not exists(db):
+            if note_id is not None and role is not None:
+                raise AtlasError('Not found: ' + str(note_id))
             return []
         query = 'SELECT * FROM shared_notes' + (' WHERE id=?' if note_id is not None else '') + ' ORDER BY id'
         rows = db.execute(query, (note_id,) if note_id is not None else ()).fetchall()
         if note_id is not None and not rows:
-            raise AtlasError('Note not found: ' + str(note_id))
+            raise AtlasError('Not found: ' + str(note_id) if role else 'Note not found: ' + str(note_id))
         result = []
         tracked = _has_states(db)
         for row in rows:
             item = dict(row)
             refs = json.loads(item['explicit_refs'])
             item['explicit_refs'] = refs
+            if role is not None and not role.allows_note(item):
+                continue
             item['anchors'] = json.loads(item['anchors'])
             states = [dict(r) | {'flags': json.loads(r['flags'])} for r in db.execute(
                 'SELECT role,ord,state,node_id,similarity,flags,reason FROM binding_state WHERE note_id=? ORDER BY role,ord',
@@ -276,6 +280,8 @@ def notes(index, note_id=None):
             item['active'] = eligible(row)
             item['linked_passages'] = db.execute('SELECT count(*) FROM note_links WHERE note_id=?', (row['id'],)).fetchone()[0]
             result.append(item)
+        if note_id is not None and not result:
+            raise AtlasError('Not found: ' + str(note_id))
         return result
 
 
@@ -313,8 +319,13 @@ def backup(index):
     (index / 'appunti_condivisi.md').write_text('\n'.join(lines), encoding='utf-8')
 
 
-def related(index, selectors, limit=6):
-    """Structured warnings shared by text and JSON consumers; validate both endpoints."""
+def related(index, selectors, limit=6, role=None):
+    """Structured warnings shared by text and JSON consumers; validate both endpoints.
+
+    When `role` is active, excluded destination sources and disallowed notes are
+    filtered out BEFORE slicing `limit` and BEFORE computing `omitted` so no
+    cross-file edge or count can leak across a role boundary.
+    """
     result = {'items': [], 'omitted': 0, 'warnings': []}
     with connect(index) as db:
         if not exists(db):
@@ -323,9 +334,10 @@ def related(index, selectors, limit=6):
         if meta(db, 'graph_edition') != meta(db, 'edition'):
             result['warnings'].append('Graph is stale; rebuild before relying on dependency coverage.')
             return result
+        vis_sids = role.visible_sids(db) if role is not None else None
         ids = set()
         for selector in selectors:
-            node = resolve(db, selector)
+            node = resolve(db, selector, role=role)
             if node['sid']:
                 check_source(db, index, node['sid'], verify=True)
                 ids.update(r[0] for r in db.execute('SELECT id FROM nodes WHERE sid=? AND kind="passage" AND start>=? AND start<?',
@@ -339,6 +351,8 @@ def related(index, selectors, limit=6):
         for row in db.execute(f'SELECT sn.*,nl.kind link_kind,nl.anchor link_anchor FROM shared_notes sn JOIN note_links nl ON nl.note_id=sn.id '
                               f'WHERE nl.node_id IN ({slots}) ORDER BY sn.id DESC,nl.score DESC', tuple(sorted(ids))):
             if eligible(row) and row['id'] not in shown:
+                if role is not None and not role.allows_note(dict(row)):
+                    continue
                 shown.add(row['id'])
                 cue = clean(row['body'], 220)
                 command = f'notes {row["id"]}'
@@ -359,11 +373,13 @@ def related(index, selectors, limit=6):
             seen.add((row['dst'], row['kind']))
             if row['note_id']:
                 note = db.execute('SELECT * FROM shared_notes WHERE id=?', (row['note_id'],)).fetchone()
-                if not eligible(note):
+                if not eligible(note) or (role is not None and not role.allows_note(dict(note))):
                     continue
             dst = db.execute('SELECT * FROM nodes WHERE id=?', (row['dst'],)).fetchone()
             if dst is None:
                 result['warnings'].append('Missing dependency target; rebuild the graph.')
+                continue
+            if vis_sids is not None and dst['sid'] not in vis_sids:
                 continue
             try:
                 source = check_source(db, index, dst['sid'], verify=True)
@@ -397,12 +413,12 @@ def format_related(data):
     return '\n'.join(lines) + '\n\n'
 
 
-def review(index):
+def review(index, role=None):
     """Notes whose bindings are not verified by equality, with what the engine found."""
     return [dict(note_id=n['id'], title=n['title'], status=n['status'], active=n['active'],
                  bindings=[b for b in n['bindings'] if b['state'] not in ACTIVE],
                  accept_command=f'notes --rebind {n["id"]}' if n['rebind_proposals'] else None)
-            for n in notes(index) if n['status'] != 'revoked' and n['stale_bindings']]
+            for n in notes(index, role=role) if n['status'] != 'revoked' and n['stale_bindings']]
 
 
 def accept_rebind(index, note_id, author='reviewer'):

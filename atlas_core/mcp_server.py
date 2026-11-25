@@ -274,9 +274,11 @@ def _argv(name, a):
 
 
 class Server:
-    def __init__(self, index, workspace=None, stdin=None, stdout=None):
+    def __init__(self, index, workspace=None, stdin=None, stdout=None, role_name=None):
+        from . import roles
         self.index = Path(index)
         self.workspace = Path(workspace) if workspace else None
+        self.role = roles.load_role(self.index, role_name)
         self.stdin = stdin or sys.stdin.buffer
         self.stdout = stdout or sys.stdout.buffer
         self.write_lock = threading.Lock()
@@ -284,6 +286,38 @@ class Server:
         self.watcher = None
         self.seen = 0
         self.stop = threading.Event()
+
+    def allowed_tools(self):
+        out = []
+        for t in TOOLS:
+            name = t['name']
+            if name == 'update' and not self.workspace:
+                continue
+            if self.role is not None:
+                if self.role.is_readonly and not t['annotations']['readOnlyHint']:
+                    continue
+                if name == 'events' and not self.role.allows_events:
+                    continue
+                if name in ('notes', 'review_bindings') and self.role.exposure.get('notes', False) is False and self.role.exposure.get('precedents', False) is False:
+                    continue
+                if name == 'compare_precedent' and self.role.exposure.get('precedents', False) is False:
+                    continue
+                if name in ('study', 'insights') and self.role.exposure.get('readings', False) is False:
+                    continue
+            out.append(t)
+        return out
+
+    def allowed_resources(self):
+        out = []
+        for r in RESOURCES:
+            uri = r['uri']
+            if self.role is not None:
+                if uri == 'synapse://events' and not self.role.allows_events:
+                    continue
+                if uri == 'synapse://notes' and self.role.exposure.get('notes', False) is False and self.role.exposure.get('precedents', False) is False:
+                    continue
+            out.append(r)
+        return out
 
     # transport ---------------------------------------------------------
     def send(self, message):
@@ -348,11 +382,11 @@ class Server:
         if method == 'ping':
             return {}
         if method == 'tools/list':
-            return {'tools': [t for t in TOOLS if t['name'] != 'update' or self.workspace]}
+            return {'tools': self.allowed_tools()}
         if method == 'tools/call':
             return self.tool(params['name'], params.get('arguments') or {})
         if method == 'resources/list':
-            return {'resources': RESOURCES}
+            return {'resources': self.allowed_resources()}
         if method == 'resources/templates/list':
             return {'resourceTemplates': []}
         if method == 'resources/read':
@@ -371,22 +405,24 @@ class Server:
     def root_guidance(self):
         from . import guides
         try:
-            found = guides.show(self.index, 'root')['items']
+            found = guides.show(self.index, 'root', role=self.role)['items']
         except (AtlasError, OSError, sqlite3.Error):
             return ''
-        return '\n\nWORKSPACE GUIDANCE (root):\n' + found[0]['text'] if found else ''
+        if not found:
+            return ''
+        blocks = [f"\n\nWORKSPACE GUIDANCE ({item['scope']}):\n{item['text']}" for item in found]
+        return ''.join(blocks)
 
     def resource_name(self, uri):
-        if uri not in AFFECTS:
+        if uri not in {r['uri'] for r in self.allowed_resources()}:
             raise KeyError(uri)
         return uri
 
     def resource(self, uri):
         from . import memory
-        from .view import report
         self.resource_name(uri)
         if uri == 'synapse://notes':
-            return {'notes': memory.notes(self.index)}
+            return {'notes': memory.notes(self.index, role=self.role)}
         if uri == 'synapse://events':
             last = events.read(self.index, 0, 1)['last_seq']
             return events.read(self.index, max(0, last - 50), 50)
@@ -394,12 +430,15 @@ class Server:
 
     def engine(self, name, arguments):
         from . import cli
+        role_flag = ['--role', self.role.name] if self.role is not None else []
         if name == 'update':
+            if self.role is not None and self.role.is_readonly:
+                raise AtlasError('Operation not permitted for readonly role: ' + self.role.name)
             if not self.workspace:
                 raise AtlasError('This server was started without --workspace; update is unavailable.')
-            argv = ['aggiorna', '--workspace', str(self.workspace), '--quiet'] + (['--verifica'] if arguments.get('verify') else [])
+            argv = ['aggiorna', '--workspace', str(self.workspace), '--quiet'] + role_flag + (['--verifica'] if arguments.get('verify') else [])
         else:
-            argv = _argv(name, arguments) + ['--json', '--indice', str(self.index)]
+            argv = _argv(name, arguments) + ['--json', '--indice', str(self.index)] + role_flag
         captured = io.StringIO()
         try:
             with contextlib.redirect_stderr(captured):
@@ -410,8 +449,8 @@ class Server:
 
     def tool(self, name, arguments):
         try:
-            if name not in {t['name'] for t in TOOLS}:
-                raise AtlasError('Unknown tool: ' + str(name))
+            if name not in {t['name'] for t in self.allowed_tools()}:
+                raise AtlasError('Unknown or disallowed tool: ' + str(name))
             data = self.engine(name, arguments)
         except (AtlasError, OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
             return {'content': [{'type': 'text', 'text': 'Synapse KB: ' + str(exc)}], 'isError': True}
@@ -453,5 +492,5 @@ class Server:
                     self.send({'jsonrpc': '2.0', 'method': 'notifications/resources/updated', 'params': {'uri': uri}})
 
 
-def serve(index, workspace=None):
-    Server(index, workspace).run()
+def serve(index, workspace=None, role_name=None):
+    Server(index, workspace, role_name=role_name).run()

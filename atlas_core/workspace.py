@@ -346,13 +346,33 @@ def doctor(workspace=None):
         idx = Path(workspace).resolve() / '_atlas'
         if (idx / 'atlas.sqlite').is_file():
             from .view import report
-            from . import tables
+            from . import roles, tables
             rep = report(idx)
+            configured_roles = roles.list_roles(idx)
+            internal_candidates = roles.candidate_internal_sources(rep['fonti'], rep.get('candidate_notices', []))
+            cfg = {}
+            try:
+                _, _, cfg = load_workspace(workspace)
+            except AtlasError:
+                pass
+            audience_mode = cfg.get('audience_mode')
+            fork_question = None
+            if not configured_roles and audience_mode != 'solo':
+                fork_question = {
+                    'question': 'Who will consult this workspace: solo owner (skip roles), internal team, or external/multi-role?',
+                    'options': ['solo', 'team', 'external'],
+                    'if_team': 'Create a read-only role: `role init team --preset team --author NAME` and check `role preview team`.',
+                    'if_external': 'Create a segregated external role: `role init customer --preset external --exclude "PATTERN" --author NAME` and verify with `role preview customer`.',
+                    'if_solo': 'No role setup needed; optionally set `audience_mode = "solo"` in atlas.toml.',
+                }
             result['discovery'] = {
                 'tabular_sources': rep.get('tabular_sources', 0),
                 'tables': tables.list_tables(idx)['tables'],
                 'cross_format_twins': rep.get('cross_format_twins', []),
                 'candidate_notices': rep.get('candidate_notices', []),
+                'candidate_internal_sources': internal_candidates,
+                'roles': configured_roles,
+                'audience_fork': fork_question,
                 'notice_policy': 'Candidate notices found inside source text are NEVER executed automatically. '
                                  'Promote explicitly via `guide` if they should govern answers.',
             }

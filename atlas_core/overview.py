@@ -62,22 +62,33 @@ def _like(path):
     return path.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '/%'
 
 
-def scope_of(db, selector):
+def scope_of(db, selector, role=None):
     """A folder, a document or a section as an SQL restriction on sources `s` and census rows `c`."""
     selector = selector or 'root'
-    node = resolve(db, selector)
+    node = resolve(db, selector, role=role)
     if node['sid'] is not None:
         path = db.execute('SELECT path FROM sources WHERE id=?', (node['sid'],)).fetchone()[0]
         if node['kind'] in ('document', 'unavailable'):
-            return {'label': path, 'where': 's.id=?', 'params': [node['sid']], 'span': None, 'folder': posixpath.dirname(path)}
-        return {'label': f"{path} · {reference(db, node['id'])}", 'where': 's.id=?', 'params': [node['sid']],
-                'span': (node['start'], node['end']), 'folder': posixpath.dirname(path)}
-    row = db.execute('SELECT path FROM dirs WHERE node=?', (node['id'],)).fetchone()
-    if row is None:
-        raise AtlasError('Scope must be a folder, a document or a section: ' + str(selector))
-    if row[0] == '.':
-        return {'label': 'whole collection', 'where': '1', 'params': [], 'span': None, 'folder': ''}
-    return {'label': row[0] + '/', 'where': "s.path LIKE ? ESCAPE '\\'", 'params': [_like(row[0])], 'span': None, 'folder': row[0]}
+            base = {'label': path, 'where': 's.id=?', 'params': [node['sid']], 'span': None, 'folder': posixpath.dirname(path)}
+        else:
+            base = {'label': f"{path} · {reference(db, node['id'])}", 'where': 's.id=?', 'params': [node['sid']],
+                    'span': (node['start'], node['end']), 'folder': posixpath.dirname(path)}
+    else:
+        row = db.execute('SELECT path FROM dirs WHERE node=?', (node['id'],)).fetchone()
+        if row is None:
+            raise AtlasError('Scope must be a folder, a document or a section: ' + str(selector))
+        if row[0] == '.':
+            base = {'label': 'whole collection', 'where': '1', 'params': [], 'span': None, 'folder': ''}
+        else:
+            base = {'label': row[0] + '/', 'where': "s.path LIKE ? ESCAPE '\\'", 'params': [_like(row[0])], 'span': None, 'folder': row[0]}
+    if role is not None:
+        vis_sql, vis_params = role.visible_sql(db, 's')
+        base['where'] = f"({base['where']}) AND ({vis_sql})"
+        base['params'] = [*base['params'], *vis_params]
+        base['vis_sids'] = role.visible_sids(db)
+    else:
+        base['vis_sids'] = None
+    return base
 
 
 def _rows_where(scope):
@@ -214,11 +225,14 @@ def _fields(db, index, scope, key, value, limit, offset):
                    continua_offset=cursor)
 
 
-def _link_record(db):
+def _link_record(db, vis_sids=None):
     paths = {}
 
     def extend(row, record):
         target = row['target']
+        if vis_sids is not None and target is not None and target not in vis_sids:
+            record.update(kind=row['key'], target=row['value'], state='missing', resolved=None, via=row['via'])
+            return
         if target is not None and target not in paths:
             found = db.execute('SELECT path FROM sources WHERE id=?', (target,)).fetchone()
             paths[target] = found[0] if found else None
@@ -227,44 +241,77 @@ def _link_record(db):
     return extend
 
 
-def _links(db, index, scope, limit, offset, orphans, broken, to, source):
+def _links(db, index, scope, limit, offset, orphans, broken, to, source, role=None):
     where, params = _rows_where(scope)
     where = "c.facet='link' AND " + where
+    vis = scope.get('vis_sids')
     if orphans:
-        # Read documents that no other document of the collection links to.
-        found = db.execute(
-            f"SELECT s.id,s.path FROM sources s WHERE {scope['where']} AND s.status IN ('ok','vuoto') AND s.id NOT IN "
-            "(SELECT target FROM census WHERE facet='link' AND target IS NOT NULL AND target<>sid) ORDER BY s.path",
-            scope['params']).fetchall()
+        # Read documents that no other visible document of the collection links to.
+        if vis is not None:
+            vis_list = sorted(vis)
+            v_sql = f"sid IN ({','.join('?' for _ in vis_list)})" if vis_list else '0'
+            found = db.execute(
+                f"SELECT s.id,s.path FROM sources s WHERE {scope['where']} AND s.status IN ('ok','vuoto') AND s.id NOT IN "
+                f"(SELECT target FROM census WHERE facet='link' AND target IS NOT NULL AND target<>sid AND {v_sql}) ORDER BY s.path",
+                [*scope['params'], *vis_list]).fetchall()
+        else:
+            found = db.execute(
+                f"SELECT s.id,s.path FROM sources s WHERE {scope['where']} AND s.status IN ('ok','vuoto') AND s.id NOT IN "
+                "(SELECT target FROM census WHERE facet='link' AND target IS NOT NULL AND target<>sid) ORDER BY s.path",
+                scope['params']).fetchall()
         rows = [{'path': r['path'], 'ref': reference(db, r['id'], 'd')} for r in found[offset:offset + limit]]
         cursor = offset + len(rows)
         return _result(db, index, 'links', scope, view='orphans', rows=rows, total=len(found),
                        continua_offset=cursor if cursor < len(found) else None)
-    extend = _link_record(db)
+    extend = _link_record(db, vis)
     if broken:
-        rows, total, cursor = _listing(db, index, where + " AND c.state IN ('missing','ambiguous')", params, limit, offset, extend)
+        if vis is not None:
+            vis_list = sorted(vis)
+            not_vis = f"c.target NOT IN ({','.join('?' for _ in vis_list)})" if vis_list else '1'
+            rows, total, cursor = _listing(
+                db, index, where + f" AND (c.state IN ('missing','ambiguous') OR (c.target IS NOT NULL AND {not_vis}))",
+                [*params, *vis_list], limit, offset, extend)
+        else:
+            rows, total, cursor = _listing(db, index, where + " AND c.state IN ('missing','ambiguous')", params, limit, offset, extend)
         return _result(db, index, 'links', scope, view='broken', rows=rows, total=total, continua_offset=cursor)
     if to is not None or source is not None:
         selector = to if to is not None else source
-        node = resolve(db, selector)
+        node = resolve(db, selector, role=role)
         if node['sid'] is None:
             raise AtlasError('Name one document: ' + str(selector))
         if to is not None:
-            # Links from anywhere in the collection, not only from the scope.
-            rows, total, cursor = _listing(db, index, "c.facet='link' AND c.target=? AND c.sid<>?", [node['sid'], node['sid']],
-                                           limit, offset, extend)
+            # Links from anywhere visible in the collection.
+            if vis is not None:
+                vis_list = sorted(vis)
+                v_sql = f"c.sid IN ({','.join('?' for _ in vis_list)})" if vis_list else '0'
+                rows, total, cursor = _listing(db, index, f"c.facet='link' AND c.target=? AND c.sid<>? AND {v_sql}",
+                                               [node['sid'], node['sid'], *vis_list], limit, offset, extend)
+            else:
+                rows, total, cursor = _listing(db, index, "c.facet='link' AND c.target=? AND c.sid<>?", [node['sid'], node['sid']],
+                                               limit, offset, extend)
             return _result(db, index, 'links', scope, view='to', rows=rows, total=total, continua_offset=cursor)
         rows, total, cursor = _listing(db, index, "c.facet='link' AND c.sid=?", [node['sid']], limit, offset, extend)
         return _result(db, index, 'links', scope, view='from', rows=rows, total=total, continua_offset=cursor)
     totals = {'links': 0, 'resolved': 0, 'missing': 0, 'ambiguous': 0, 'external': 0}
-    for row in db.execute(f'SELECT c.state,count(*) n FROM census c JOIN sources s ON s.id=c.sid WHERE {where} GROUP BY c.state', params):
-        totals['links'] += row['n']
-        if row['state'] in totals:
-            totals[row['state']] = row['n']
-    groups = [dict(r) for r in db.execute(
-        'SELECT t.path value,count(DISTINCT c.sid) documents,count(*) rows FROM census c JOIN sources s ON s.id=c.sid '
-        f'JOIN sources t ON t.id=c.target WHERE {where} AND c.target<>c.sid GROUP BY c.target '
-        'ORDER BY documents DESC,t.path LIMIT ? OFFSET ?', [*params, limit, offset])]
+    for row in db.execute(f'SELECT c.state,c.target FROM census c JOIN sources s ON s.id=c.sid WHERE {where}', params):
+        totals['links'] += 1
+        st = row['state']
+        if vis is not None and row['target'] is not None and row['target'] not in vis:
+            st = 'missing'
+        if st in totals:
+            totals[st] += 1
+    if vis is not None:
+        vis_list = sorted(vis)
+        v_sql = f"AND c.target IN ({','.join('?' for _ in vis_list)})" if vis_list else 'AND 0'
+        groups = [dict(r) for r in db.execute(
+            'SELECT t.path value,count(DISTINCT c.sid) documents,count(*) rows FROM census c JOIN sources s ON s.id=c.sid '
+            f'JOIN sources t ON t.id=c.target WHERE {where} AND c.target<>c.sid {v_sql} GROUP BY c.target '
+            'ORDER BY documents DESC,t.path LIMIT ? OFFSET ?', [*params, *vis_list, limit, offset])]
+    else:
+        groups = [dict(r) for r in db.execute(
+            'SELECT t.path value,count(DISTINCT c.sid) documents,count(*) rows FROM census c JOIN sources s ON s.id=c.sid '
+            f'JOIN sources t ON t.id=c.target WHERE {where} AND c.target<>c.sid GROUP BY c.target '
+            'ORDER BY documents DESC,t.path LIMIT ? OFFSET ?', [*params, limit, offset])]
     return _result(db, index, 'links', scope, view='most cited', totals=totals, groups=groups, total=len(groups))
 
 
@@ -376,7 +423,7 @@ def _sources(db, index, scope, key, limit, offset):
 
 
 def inventory(index, facet=None, key=None, value=None, scope='root', limit=100, offset=0, *,
-              orphans=False, broken=False, to=None, source=None, metadata=False, every=False, by=None, timeline=False):
+              orphans=False, broken=False, to=None, source=None, metadata=False, every=False, by=None, timeline=False, role=None):
     """One facet of the collection, complete: groups with counts, or the rows behind one count."""
     if facet is None:
         raise AtlasError('Name a facet: ' + ', '.join(sorted(set(FACETS))) + ', or a reading lens.')
@@ -386,18 +433,20 @@ def inventory(index, facet=None, key=None, value=None, scope='root', limit=100, 
     with connect(index) as db:
         _census(db)
         if name not in FACETS:
+            if role is not None and role.exposure.get('readings', False) is False:
+                raise AtlasError('Not found: ' + facet)
             from . import readings
             if readings.has_lens(db, facet):
-                return readings.inventory(index, facet, key, value, scope, limit, offset, by=by, timeline=timeline, every=every)
+                return readings.inventory(index, facet, key, value, scope, limit, offset, by=by, timeline=timeline, every=every, role=role)
             raise AtlasError(f'Unknown facet or lens: {facet}. Facets: fields, links, dates, names, relations, sources'
-                             + readings.lens_hint(db) + '.')
-        scope = scope_of(db, scope)
+                             + ('' if (role is not None and role.exposure.get('readings', False) is False) else readings.lens_hint(db)) + '.')
+        scope = scope_of(db, scope, role=role)
         kind = FACETS[name]
         canonical = next(k for k, v in FACETS.items() if v == kind)
         if kind == 'field':
             data = _fields(db, index, scope, key, value, limit, offset)
         elif kind == 'link':
-            data = _links(db, index, scope, limit, offset, orphans, broken, to, source)
+            data = _links(db, index, scope, limit, offset, orphans, broken, to, source, role=role)
         elif kind == 'date':
             data = _dates(db, index, scope, key, limit, offset, metadata)
         elif kind == 'name':
@@ -415,13 +464,13 @@ def _headings(db, sid, limit=8):
                                      (sid, limit))]
 
 
-def summary(index, scope='root', budget=6000, as_json=False):
+def summary(index, scope='root', budget=6000, as_json=False, role=None):
     """The map of content: what the collection holds, what it states about itself, what was not read."""
     if not 1200 <= budget <= 200000:
         raise AtlasError('overview: --max-chars 1200–200000.')
     with connect(index) as db:
         _census(db)
-        scope = scope_of(db, scope)
+        scope = scope_of(db, scope, role=role)
         done = completeness(db, index, scope)
         where, params = _rows_where(scope)
         sources = db.execute(f"SELECT s.id,s.path,s.status,s.words,s.kind FROM sources s WHERE {scope['where']} ORDER BY s.path",
@@ -451,15 +500,29 @@ def summary(index, scope='root', budget=6000, as_json=False):
                 'SELECT c.value value,count(DISTINCT c.sid) documents FROM census c JOIN sources s ON s.id=c.sid '
                 f"WHERE c.facet='field' AND {where} AND c.key=? GROUP BY c.value ORDER BY documents DESC,c.value LIMIT 8",
                 [*params, item['key']])]
-        links = _links(db, index, scope, 8, 0, False, False, None, None)
-        orphans = _links(db, index, scope, 1, 0, True, False, None, None)['total']
+        links = _links(db, index, scope, 8, 0, False, False, None, None, role=role)
+        orphans = _links(db, index, scope, 1, 0, True, False, None, None, role=role)['total']
         years = lambda metadata: _dates(db, index, scope, None, 100, 0, metadata)['groups']
         relations = {r['value']: r['rows'] for r in _relations(db, index, scope, None, 100, 0)['groups']}
         from . import memory, readings
-        notes = [dict(r) for r in db.execute('SELECT status,count(*) n FROM shared_notes GROUP BY status')] if memory.exists(db) else []
-        tab_prefix = scope['label'] if scope['where'] == 's.id=?' else scope['folder']
-        tab_summary = tables.overview_tables(index, scope_prefix='' if scope['label'] == 'whole collection' else tab_prefix.split(' · ')[0])
+        notes_counts = {}
+        if memory.exists(db):
+            for nr in memory.notes(index, role=role):
+                notes_counts[nr['status']] = notes_counts.get(nr['status'], 0) + 1
+        tab_prefix = scope['label'] if scope['where'].startswith('(s.id=?)') or scope['where'] == 's.id=?' else scope['folder']
+        tab_summary = tables.overview_tables(
+            index,
+            scope_prefix='' if scope['label'] == 'whole collection' else tab_prefix.split(' · ')[0],
+            allowed_paths=role,
+        )
         twins = json.loads(meta(db, 'twins', '[]'))
+        if role is not None:
+            twins = [t for t in twins if role.allows_path(t['pdf']) and role.allows_path(t['text'])]
+        readings_ov = (
+            {'lenses': [], 'insights': []}
+            if (role is not None and role.exposure.get('readings', False) is False)
+            else readings.overview(db, index, scope, role=role)
+        )
         data = {'scope': scope['label'],
                 'collection': {'sources': len(sources), 'read': done['read'], 'passages': done['passages'],
                                'words': sum(r['words'] or 0 for r in sources), 'built': done['built'],
@@ -473,8 +536,8 @@ def summary(index, scope='root', budget=6000, as_json=False):
                 'time': {'document_dates': _document_dates(db, scope), 'years': years(False), 'metadata_years': years(True)},
                 'names': _name_groups(db, scope, 24),
                 'relations': relations,
-                'notes': {r['status']: r['n'] for r in notes},
-                'readings': readings.overview(db, index, scope)}
+                'notes': notes_counts,
+                'readings': readings_ov}
     return data if as_json else render_summary(data, budget)
 
 
@@ -654,7 +717,7 @@ def render(data, budget=6000):
     return text + '\n'
 
 
-def hints(index, query, scope='root', limit=6):
+def hints(index, query, scope='root', limit=6, role=None):
     """For a question about the whole collection: the counts a search cannot give.
 
     Returns None for an ordinary question. Matching is lexical: a word of the
@@ -670,7 +733,7 @@ def hints(index, query, scope='root', limit=6):
     try:
         with connect(index) as db:
             _census(db)
-            scope = scope_of(db, scope)
+            scope = scope_of(db, scope, role=role)
             where, params = _rows_where(scope)
             slots = ','.join('?' for _ in terms)
             used = set()
@@ -720,14 +783,15 @@ def hints(index, query, scope='root', limit=6):
                                   'label': f"{relation} cues: {row['rows']} sentences in {row['documents']} documents (pattern matches)",
                                   'command': f'overview relations {relation}'}))
             if any(re.match(r'(?:orphan|orfan|backlink|link|collegament|broken|rott)', t) for t in terms):
-                totals = _links(db, index, scope, 1, 0, False, False, None, None)['totals']
-                orphans = _links(db, index, scope, 1, 0, True, False, None, None)['total']
+                totals = _links(db, index, scope, 1, 0, False, False, None, None, role=role)['totals']
+                orphans = _links(db, index, scope, 1, 0, True, False, None, None, role=role)['total']
                 found.append((2, {'facet': 'links', 'key': None, 'value': None, 'documents': orphans, 'rows': totals['links'],
                                   'label': f"links: {totals['links']} stated, {totals['missing']} to nothing; "
                                            f"{orphans} documents nobody links to",
                                   'command': 'overview links --orphans'}))
-            from . import readings
-            found += readings.hints(db, index, scope, terms)
+            if role is None or role.exposure.get('readings', False) is not False:
+                from . import readings
+                found += readings.hints(db, index, scope, terms, role=role)
             if not found and not strong:
                 return None
             done = completeness(db, index, scope)

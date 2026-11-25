@@ -21,8 +21,11 @@ links, dates, candidate names and relation cues, each with its byte range.
 `overview.py` counts and lists those rows and computes what a count was made
 on. `readings.py` owns lenses, the ledger of passages read, facts with
 verified quotes, and insights. See [OVERVIEW.md](OVERVIEW.md).
-`events.py` is the append-only journal. `mcp_server.py` exposes the
-CLI operations over MCP stdio. `visuals.py` produces offline snapshots.
+`events.py` is the append-only journal. `roles.py` enforces optional per-role
+visibility globs, read-only mutation gates and derived-layer exposure boundaries
+(`WORKSPACE/roles/<name>.toml`). `mcp_server.py` exposes the
+CLI operations over MCP stdio (with immutable startup role binding via `--role`).
+`visuals.py` produces offline governance, topology and Obsidian snapshots.
 `workspace.py` and `cli.py` implement setup, configuration and command routing.
 
 The extraction/navigation engine was adapted from the author's earlier Atlas
@@ -36,6 +39,7 @@ patching and embedded alternative CLI implementations have been removed.
 |---|---|
 | Original documents | Evidence; never rewritten by this tool |
 | atlas.toml / RULES.md | User configuration and agent policy |
+| roles/<name>.toml (+ .md) | Optional consultation roles defining read-only gates, path/table globs, exposure and voice |
 | guides/<path>/GUIDE.md | The owner's guidance per folder or document; in the workspace, never in sources |
 | sources / nodes / search | Derived index with hashes and provenance |
 | tables.sqlite | Derived streaming store for large tabular sources (`status = tabular`), shadow numeric/date columns and inferred join candidates |
@@ -111,11 +115,15 @@ cited heading whose title is unique in the corpus (`origin: reference`).
 Selection is bounded per node. Its scores are not
 calibrated confidence values. Broad or misleading headings remain a known risk.
 
-HTML embeds escaped JSON, draws on a canvas and uses DOM text nodes for the side panel. It contains
-no CDN, fetch or external script. Macro view groups passages by source and top
-heading; micro view shows passages and notes. Both add folder and document
-nodes joined by `struttura` edges: these say where a text is stored and are
-not dependency candidates, so they are excluded from every relationship count.
-The Obsidian vault repeats the source folder tree, names notes after the
-document and heading, and never overwrites a file it did not generate. Exports preserve incoming/outgoing
-links and disclose selection limits; the CLI remains the place for fuller reads.
+HTML embeds escaped JSON into a self-contained offline governance and topology
+console (`viewer.html`) using safe DOM text nodes and inline SVG, with no CDN,
+fetch or external script. It provides four views: Overview & Coverage (source
+matrix, SHA-256 fingerprints, hygiene notices), Architecture & Links (deterministic
+layered prose/dependency/table diagram plus section/passage explorer), Tabular
+Catalog (SQLite schema, numeric stats, categorical profiles and inferred joins),
+and Role Security (live role-boundary switcher and blocked cross-boundary leaks).
+`export --role NAME --output DIR` writes a physically filtered bundle omitting
+hidden sources, tables, edges, notes and other roles. `graph.json` keeps the
+bounded `macro` and `micro` snapshots (with `struttura` folder/document hubs
+excluded from relationship counts) feeding the Obsidian vault, which mirrors the
+source folder tree and never overwrites user-created notes.

@@ -12,26 +12,46 @@ from .common import ACCOUNTED_STATES, AtlasError, EXTRACTED_STATES, GENERIC, STO
 from .index import connect, get_root, meta, reference
 
 
-def resolve(db, selector='root'):
+def _visible_folder(db, node, vis_sids):
+    row = db.execute('SELECT path FROM dirs WHERE node=?', (node['id'],)).fetchone()
+    if row is None:
+        return True
+    if row['path'] == '.':
+        return True
+    prefix = row['path'] + '/'
+    return any(
+        r['id'] in vis_sids and (r['path'] == row['path'] or r['path'].startswith(prefix))
+        for r in db.execute('SELECT id, path FROM sources')
+    )
+
+
+def resolve(db, selector='root', role=None):
     if selector in {'root', '.', ''}:
         return db.execute('SELECT n.* FROM nodes n JOIN dirs d ON d.node=n.id WHERE d.path="."').fetchone()
     match = re.fullmatch(r'([nd])(\d+)-([0-9a-f]{8})', selector)
     if match:
         if selector != reference(db, int(match[2]), match[1]):
-            raise AtlasError('Riferimento superato, alterato o appartenente a un altro indice/versione: ' + selector)
+            raise AtlasError('Not found: ' + selector if role else 'Riferimento superato, alterato o appartenente a un altro indice/versione: ' + selector)
         selector = match[1] + match[2]
     elif re.fullmatch(r'[nd]\d+(?:-\w*)?', selector):
-        raise AtlasError('Riferimento incompleto o malformato. Copiare anche il suffisso di controllo.')
+        raise AtlasError('Not found: ' + selector if role else 'Riferimento incompleto o malformato. Copiare anche il suffisso di controllo.')
+    node = None
     if re.fullmatch(r'n\d+', selector):
-        row = db.execute('SELECT * FROM nodes WHERE id=?', (int(selector[1:]),)).fetchone()
-        if not row:
-            raise AtlasError('Riferimento assente o superato dopo un aggiornamento: ' + selector)
-        return row
-    if re.fullmatch(r'd\d+', selector):
-        row = db.execute('SELECT n.* FROM nodes n JOIN sources s ON s.root_node=n.id WHERE s.id=?', (int(selector[1:]),)).fetchone()
-        if row:
-            return row
-        raise AtlasError('Documento rimosso o riferimento superato: ' + selector)
+        node = db.execute('SELECT * FROM nodes WHERE id=?', (int(selector[1:]),)).fetchone()
+        if not node:
+            raise AtlasError('Not found: ' + selector if role else 'Riferimento assente o superato dopo un aggiornamento: ' + selector)
+    elif re.fullmatch(r'd\d+', selector):
+        node = db.execute('SELECT n.* FROM nodes n JOIN sources s ON s.root_node=n.id WHERE s.id=?', (int(selector[1:]),)).fetchone()
+        if not node:
+            raise AtlasError('Not found: ' + selector if role else 'Documento rimosso o riferimento superato: ' + selector)
+    if node is not None:
+        if role is not None:
+            vis = role.visible_sids(db)
+            if node['sid'] is not None and node['sid'] not in vis:
+                raise AtlasError('Not found: ' + selector)
+            if node['sid'] is None and not _visible_folder(db, node, vis):
+                raise AtlasError('Not found: ' + selector)
+        return node
     target, number = selector.replace('\\', '/'), None
     if target.startswith('./'):
         target = target[2:]
@@ -40,18 +60,22 @@ def resolve(db, selector='root'):
         target, number = match[1], int(match[2])
     folder = db.execute('SELECT n.* FROM nodes n JOIN dirs d ON d.node=n.id WHERE d.path=?', (target,)).fetchone()
     if folder is not None and number is None:
+        if role is not None and not _visible_folder(db, folder, role.visible_sids(db)):
+            raise AtlasError('Not found: ' + selector)
         return folder
     sources = db.execute('SELECT * FROM sources WHERE path=?', (target,)).fetchall()
     if not sources:
         sources = [s for s in db.execute('SELECT * FROM sources WHERE path LIKE ?', ('%' + target,)) if Path(s['path']).name == target]
+    if role is not None:
+        sources = [s for s in sources if role.allows_path(s['path'])]
     if len(sources) != 1:
-        raise AtlasError('Selettore assente o ambiguo: ' + selector + '. Usare percorso relativo completo oppure nNUMERO.')
+        raise AtlasError('Not found: ' + selector if role else 'Selettore assente o ambiguo: ' + selector + '. Usare percorso relativo completo oppure nNUMERO.')
     source = sources[0]
     if number is not None:
         candidates = db.execute('SELECT * FROM nodes WHERE sid=? AND kind="passage" AND line<=? AND end_line>=? ORDER BY start',
                                 (source['id'], number, number)).fetchall()
         if len(candidates) != 1:
-            raise AtlasError('Riga assente o condivisa da più blocchi (testo su una sola riga). Usare i riferimenti nNUMERO.')
+            raise AtlasError('Not found: ' + selector if role else 'Riga assente o condivisa da più blocchi (testo su una sola riga). Usare i riferimenti nNUMERO.')
         return candidates[0]
     return db.execute('SELECT * FROM nodes WHERE id=?', (source['root_node'],)).fetchone()
 
@@ -161,14 +185,31 @@ def frontier(db, node, budget=1600):
     return entries
 
 
-def explore(index: Path, selector='root', budget=1600, offset=0, as_json=False):
+def _entry_visible(db, entry, vis_sids):
+    if entry['sid'] is not None:
+        return entry['sid'] in vis_sids
+    if entry['kind'] == 'directory':
+        return _visible_folder(db, entry, vis_sids)
+    # Presentation group above folders/documents: check recursively
+    sub = db.execute(
+        'WITH RECURSIVE sub(id, sid) AS (SELECT id, sid FROM nodes WHERE parent=? '
+        'UNION ALL SELECT n.id, n.sid FROM nodes n JOIN sub ON n.parent=sub.id) '
+        'SELECT DISTINCT sid FROM sub WHERE sid IS NOT NULL', (entry['id'],)
+    ).fetchall()
+    return any(r[0] in vis_sids for r in sub)
+
+
+def explore(index: Path, selector='root', budget=1600, offset=0, as_json=False, role=None):
     if not 600 <= budget <= 100000:
         raise AtlasError('Budget mappa ammesso: 600–100000 caratteri.')
     with connect(index) as db:
-        node = resolve(db, selector)
+        node = resolve(db, selector, role=role)
         if node['sid'] is not None and node['kind'] != 'unavailable':
             check_source(db, index, node['sid'])
         entries = frontier(db, node, budget)
+        vis_sids = role.visible_sids(db) if role is not None else None
+        if vis_sids is not None:
+            entries = [e for e in entries if _entry_visible(db, e, vis_sids)]
         if as_json:
             return {'ambito': reference(db, node['id']), 'voci': [dict(r) | {'ref': reference(db, r['id'])} for r in entries], 'budget_caratteri': budget}
         header = f'# {label(node)} · {reference(db, node["id"])}\n'
@@ -177,13 +218,14 @@ def explore(index: Path, selector='root', budget=1600, offset=0, as_json=False):
         if not entries:
             header += 'Nessuna voce testuale in questo ambito; consultare copertura.md.\n'
         footer = '\nApri un riferimento con esplora oppure leggi. Ricerca libera sempre disponibile.\n'
-        missing = db.execute('SELECT count(*) FROM sources WHERE status NOT IN ("ok","vuoto","tabular","skipped_twin")').fetchone()[0]
+        vis_sql, vis_params = (role.visible_sql(db, 'sources') if role is not None else ('1', []))
+        missing = db.execute(f'SELECT count(*) FROM sources WHERE ({vis_sql}) AND status NOT IN ("ok","vuoto","tabular","skipped_twin")', vis_params).fetchone()[0]
         if missing:
             footer += f'{missing} fonti non estratte: consultare copertura.md.\n'
-        tabular_n = db.execute('SELECT count(*) FROM sources WHERE status="tabular"').fetchone()[0]
+        tabular_n = db.execute(f'SELECT count(*) FROM sources WHERE ({vis_sql}) AND status="tabular"', vis_params).fetchone()[0]
         if tabular_n:
             footer += f'{tabular_n} fonti tabellari in tables.sqlite: usare table list / table schema / table query.\n'
-        partial = db.execute("SELECT count(*) FROM sources WHERE status='ok' AND (warnings LIKE '%senza testo%' OR warnings LIKE '%non estratt%' OR warnings LIKE '%revisioni%')").fetchone()[0]
+        partial = db.execute(f"SELECT count(*) FROM sources WHERE ({vis_sql}) AND status='ok' AND (warnings LIKE '%senza testo%' OR warnings LIKE '%non estratt%' OR warnings LIKE '%revisioni%')", vis_params).fetchone()[0]
         if partial:
             footer += f'{partial} fonti con lacune segnalate: consultare copertura.md.\n'
         if any(e['kind'] in {'group', 'passage'} for e in entries):
@@ -243,7 +285,7 @@ def localize(index: Path, selectors):
     return result
 
 
-def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=False, neighbors=0, section=False):
+def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=False, neighbors=0, section=False, role=None):
     if budget < 600 or budget > 1000000:
         raise AtlasError('Budget lettura ammesso: 600–1000000 caratteri.')
     if not selectors or len(selectors) > 64:
@@ -257,7 +299,7 @@ def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=F
     with connect(index) as db:
         seen_sources = {}
         for i, selector in enumerate(dict.fromkeys(selectors)):
-            node = resolve(db, selector)
+            node = resolve(db, selector, role=role)
             if node['sid'] is None:
                 raise AtlasError('Questo riferimento è un gruppo di fonti. Usare esplora per scegliere un documento.')
             source = seen_sources.get(node['sid'])
@@ -269,13 +311,15 @@ def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=F
                 from . import tables
                 room = max(600, budget - len(output))
                 if as_json:
-                    records.extend(tables.preview_source(index, source['path'], room, as_json=True))
+                    records.extend(tables.preview_source(index, source['path'], room, as_json=True, allowed_paths=role))
                 else:
-                    output += tables.preview_source(index, source['path'], room, as_json=False)
+                    output += tables.preview_source(index, source['path'], room, as_json=False, allowed_paths=role)
                 continue
             if source['status'] == 'skipped_twin':
                 aliases = json.loads(meta(db, 'twin_aliases', '{}'))
                 active_twin = aliases.get(source['path'], '')
+                if role is not None and active_twin and not role.allows_path(active_twin):
+                    active_twin = ''
                 msg = (f'## {reference(db, node["id"])} · {source["path"]}\n'
                        f'Skipped cross-format twin (prefer_text_twins=true); active text source: {active_twin or "see status"}.\n'
                        + (f'Read the active twin: read "{active_twin}"\n' if active_twin else ''))
@@ -352,7 +396,7 @@ def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=F
 
 
 def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=False,
-         all_matches=False, offset=0, edition=None):
+         all_matches=False, offset=0, edition=None, role=None):
     if budget is None:
         budget = min(100000, max(3200, limit * 520))
     if not 600 <= budget <= 100000 or not 1 <= limit <= 50:
@@ -367,14 +411,25 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
         current_edition = meta(db, 'edition')
         if edition is not None and str(edition) != current_edition:
             raise AtlasError('Indice aggiornato durante la paginazione: ricominciare la ricerca.')
-        node = resolve(db, scope)
-        extra, params = '', []
+        node = resolve(db, scope, role=role)
+        vis_extra, vis_params = '', []
+        if role is not None:
+            vis_sids = sorted(role.visible_sids(db))
+            if not vis_sids:
+                empty_msg = f'# Ricerca: {clean(query, 100)}\nNessuna corrispondenza lessicale (no lexical match).\n'
+                return ({'risultati': [], 'modalita': 'tutti i termini', 'termini': tokens, 'totale_passaggi': 0 if all_matches else None,
+                         'continua_offset': None, 'edizione': current_edition, 'outside_filter': None} if as_json else empty_msg)
+            vis_extra = f' AND n.sid IN ({",".join("?" for _ in vis_sids)})'
+            vis_params = vis_sids
+        scope_extra, scope_params = '', []
         if node['sid'] is not None:
-            extra = ' AND n.sid=? AND n.start<? AND n.end>?'
-            params = [node['sid'], node['end'], node['start']]
+            scope_extra = ' AND n.sid=? AND n.start<? AND n.end>?'
+            scope_params = [node['sid'], node['end'], node['start']]
         elif scope not in {'.', 'root', ''}:
-            extra = ' AND n.id IN (WITH RECURSIVE sub(id) AS (SELECT ? UNION ALL SELECT nodes.id FROM nodes JOIN sub ON nodes.parent=sub.id) SELECT id FROM sub)'
-            params = [node['id']]
+            scope_extra = ' AND n.id IN (WITH RECURSIVE sub(id) AS (SELECT ? UNION ALL SELECT nodes.id FROM nodes JOIN sub ON nodes.parent=sub.id) SELECT id FROM sub)'
+            scope_params = [node['id']]
+        extra = scope_extra + vis_extra
+        params = scope_params + vis_params
         rows, row_exprs = [], {}
         mode = 'tutti i termini'
         total = None
@@ -392,7 +447,8 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
             if variants != quoted:
                 tiers.append((' AND ', variants, 'tutti i termini solo con VARIANTI di desinenza (prefisso); corrispondenze da verificare'))
             if len(variants) >= 2:
-                counts_by_term = [(len(db.execute('SELECT rowid FROM search WHERE search MATCH ? LIMIT 500', [v]).fetchall()), -len(v), i, v)
+                vis_j = ' JOIN nodes n ON n.id=search.rowid' if vis_extra else ''
+                counts_by_term = [(len(db.execute(f'SELECT search.rowid FROM search{vis_j} WHERE search MATCH ?{vis_extra} LIMIT 500', [v, *vis_params]).fetchall()), -len(v), i, v)
                                   for i, v in enumerate(variants)]
                 present = [item for item in counts_by_term if item[0] > 0]
                 if len(present) >= 2:
@@ -434,18 +490,19 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                 if all_matches or len({(r['sid'], r['crumbs']) for r in rows}) >= limit:
                     break
         outside_filter = None
-        if extra and conjunctive_in_scope == 0:
+        if scope_extra and conjunctive_in_scope == 0:
+            vis_j = ' JOIN nodes n ON n.id=search.rowid' if vis_extra else ''
             for check_parts, check_mode in ((quoted, 'conjunctive'), (variants, 'prefix_conjunctive')):
                 if check_mode == 'prefix_conjunctive' and variants == quoted:
                     continue
                 check_expr = ' AND '.join(check_parts)
-                elsewhere = db.execute('SELECT count(*) FROM search WHERE search MATCH ?', [check_expr]).fetchone()[0]
+                elsewhere = db.execute(f'SELECT count(*) FROM search{vis_j} WHERE search MATCH ?{vis_extra}', [check_expr, *vis_params]).fetchone()[0]
                 if elsewhere > 0:
                     locs = db.execute(
-                        'SELECT s.path, count(*) n FROM (SELECT rowid FROM search WHERE search MATCH ? LIMIT 500) top '
+                        f'SELECT s.path, count(*) n FROM (SELECT search.rowid FROM search{vis_j} WHERE search MATCH ?{vis_extra} LIMIT 500) top '
                         'JOIN nodes n ON n.id=top.rowid JOIN sources s ON s.id=n.sid '
                         'GROUP BY s.path ORDER BY n DESC, s.path LIMIT 6',
-                        [check_expr],
+                        [check_expr, *vis_params],
                     ).fetchall()
                     outside_filter = {
                         'in_filter': 0, 'scope': scope, 'elsewhere_allowed': elsewhere,
@@ -527,13 +584,22 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                 'outside_filter': outside_filter} if as_json else output
 
 
-def report(index: Path):
+def report(index: Path, role=None):
     with connect(index) as db:
-        rows = db.execute('SELECT id,path,status,warnings,words,kind FROM sources ORDER BY path').fetchall()
-        duplicates = [dict(r) for r in db.execute('SELECT sha,count(*) numero,group_concat(path,char(10)) percorsi FROM sources GROUP BY sha HAVING count(*)>1')]
+        rows = db.execute('SELECT id,path,status,warnings,words,kind,sha FROM sources ORDER BY path').fetchall()
+        if role is not None:
+            rows = [r for r in rows if role.allows_path(r['path'])]
+        by_sha = {}
+        for r in rows:
+            if r['sha']:
+                by_sha.setdefault(r['sha'], []).append(r['path'])
+        duplicates = [{'sha': sha, 'numero': len(paths), 'percorsi': '\n'.join(paths)}
+                      for sha, paths in by_sha.items() if len(paths) > 1]
         twins = json.loads(meta(db, 'twins', '[]'))
+        if role is not None:
+            twins = [t for t in twins if role.allows_path(t['pdf']) and role.allows_path(t['text'])]
         notices_map = json.loads(meta(db, 'candidate_notices', '{}'))
-        notices = [item for items in notices_map.values() for item in items]
+        notices = [item for path, items in notices_map.items() if role is None or role.allows_path(path) for item in items]
         return {'versione': meta(db, 'version'), 'configurazione': json.loads(meta(db, 'config')),
                 'preparato': meta(db, 'built'), 'esclusioni': json.loads(meta(db, 'exclusions', '[]')),
                 'duplicati_identici': duplicates,
@@ -541,7 +607,7 @@ def report(index: Path):
                 'candidate_notices': notices,
                 'tabular_sources': sum(1 for r in rows if r['status'] == 'tabular'),
                 'skipped_twins': sum(1 for r in rows if r['status'] == 'skipped_twin'),
-                'fonti': [dict(r) | {'warnings': json.loads(r['warnings'])} for r in rows]}
+                'fonti': [{k: r[k] for k in ('id', 'path', 'status', 'words', 'kind')} | {'warnings': json.loads(r['warnings'])} for r in rows]}
 
 
 def export(index: Path, limit=200):
