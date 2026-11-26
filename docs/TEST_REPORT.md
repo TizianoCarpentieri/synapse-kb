@@ -1,60 +1,36 @@
-# Verification record — 2026-11-15, release 0.4.0a1
+# Verification record — 2026-11-26, release 0.5.0
 
-This records local checks of the prepared alpha. It does not imply publication,
-remote CI success, model accuracy or independent validation.
+This records local checks of the prepared `0.5.0` release. It does not imply
+remote CI execution, model accuracy or independent validation.
 
 ## Environment
 
-Windows 11 Home (10.0.26200), 20 logical processors, Python 3.13.3, SQLite
-3.49.1 with FTS5, pypdf 6.21.1 (the pinned version), build 1.3.0. The suite
-was also run with Python 3.11.9 (SQLite 3.45.1) and Python 3.12.10 on the same
-machine, and on Ubuntu under WSL2 (Linux 6.6, Python 3.12.3, SQLite 3.45.1)
-from a clean export of the commit, together with the portable build, the demo
-script and the public-file audit. macOS was not run.
+Windows 11, Python 3.12 with SQLite FTS5, `pypdf` 6.21.1 (pinned), headless
+Chromium for local visual QA of `_atlas/visuals/graph.html`. Linux and macOS
+were not re-run locally for `0.5.0` (configured in `.github/workflows/ci.yml`).
 
 ## Observed results
 
 | Check | Result |
 |---|---|
-| Full unittest suite | 219 tests passed, about 36 s, also with ResourceWarning as error; passed on Python 3.11.9, 3.12.10 and 3.13.3 on Windows and on Python 3.12.3 on Linux (22 s) |
-| Tests added in 0.4 | 98: census extractors and inventories, completeness, question hints, wikilink references (`tests/test_overview.py`); lenses, study batches, recording, coverage, evidence states, inventories, insights, commands, MCP (`tests/test_readings.py`); one MCP subscription test |
-| Rules checked by removal | Six rules removed one at a time (quotes in a wikilink target; wikilinks only in note files; the name threshold; `moved` against `relocated`; a missing derived text; the comparison of recorded bytes with the quote): each removal made at least one test fail |
-| Synthetic demo | 2/2 expected cross-file targets within the first six candidates; a counting question gets a count with its coverage; a recording with words that are not in the passage saves nothing |
-| Synthetic memory lifecycle | Automatic note visible; revocation effective |
-| Portable archive | Built; offline bundle test passed |
-| Wheel and source distribution | Built; the source distribution contains the sample lenses |
-| Engine network boundary | Socket-connect-blocked fixtures passed: update, note and export as before; update, overview, consult, study, recording, inventory, insight and answer for 0.4 |
-| Scale benchmark | 1,300, 13,000 and 65,000 generated passages, 0.3 and 0.4 one after the other; table in EVOLUTION.md |
-| Census cost alone | 2,000 generated sources indexed with and without the census, alternated, three times each; EVOLUTION.md |
-| A real collection | One private collection, 55 sources, 3,616 passages: census and overview; 317 passages read through `study` in 8 batches, 189 facts, 3 insights. After the last code change a full re-index left 317 of 317 passages read and 189 of 189 facts verified, and the journal chain intact. Figures in OVERVIEW.md |
-| MCP, raw JSON-RPC | Handshake; the new tools listed; counts through `overview`; a reading recorded, one with a wrong quote refused, an insight added and answered, a lens defined through the server; subscription notification for a change made right after subscribing |
-| Concurrency | Reads during a held writer lock; six parallel note writers; two processes recording readings under one lens at the same time, both committed; journal chain intact |
-| Public-file audit | Passed on the reviewed source set; heuristic, not a secret/rights guarantee |
+| Full unittest suite | 251 tests passed (`0` failures, `0` errors), covering Phases 1–3 (`tests/test_phase1.py`, `tests/test_phase2.py`, `tests/test_phase3.py`) plus all earlier suites |
+| Phase 1 checks | Streaming `.csv`/`.tsv`/`.xlsx` ingestion into `_atlas/tables.sqlite`, shadow numeric/date columns, filter-aware FTS5/B-tree planning, inferred joins, content-addressed `table:NAME#KEY=VAL` anchors, stratified PDF/text twin detection, heuristic `.txt` headings over bounded passages, universal `outside_filter` |
+| Phase 2 checks | `roles/*.toml` (`external`/`team`/`admin`), `readonly` mutation gate across CLI & MCP, zero side-channel leakage across `dependencies`/`census`/`completeness`/`tables`/MCP resources, `role preview`, adaptive 1-fork `doctor`, CTO governance & Ego-Graph console (`synapse-kb-graph-2`, Light/Dark visually QA'd in headless Chromium on real corpora), physically filtered `export --role` |
+| Phase 3 checks | `bridges` + `bridges_fts` + `_atlas/bridges.json` (`uid`, monotone `revoked`), whole-expression role-visible matching (`via: bridge #<id>`, exact conjunctive non-starvation), structural `update` tracking, opt-in PII-redacted `_atlas/usage.jsonl` with entry/age/MiB caps, inert `_atlas/review_queue.jsonl` (mechanical friction + rate-limited `flag_for_review` with `readOnlyHint: false` working even with telemetry off), `calibrate inspect` / `--since-update` / `approve` / `reject` / `apply` refusing `--author agent`, portable skill `examples/skills/synapse-calibrate/SKILL.md` |
+| In-process SDK & smart doctor | `SynapseClient` role-isolated dispatch (`tools_schema()`, `call_tool()`, telemetry logging), `doctor --source` automatic PDF/`pypdf` detection, `tables.probe` column hints |
+| Synthetic demo (`scripts/evaluate_demo.py`) | `passed: true` (~1.1 s), including v0.5 role isolation, lexical bridge, redacted flag, calibrate inspect and `SynapseClient` smoke check |
+| Structural RAG benchmark (`scripts/benchmark_rag.py --rows 5000`) | 41 prose files + 15,500 tabular rows, 0 LLM calls: 100% vs 0% cross-file exceptions; exact verified counts (6 vs 3 seen); exact SQL filter+stats+`outside_filter` (252 in 9 ms); 0/2 vs 2/2 role canary leaks; honest `False -> True` synonym recovery via confirmed bridge |
+| Scale benchmark (`scripts/benchmark.py scale`) | Before/after Phase 3 (`100` and `1,000` products): zero regression in DB size (`5.4 MiB` / `52.8 MiB`), `search p50` (`14.6 ms` / `19.3 ms`), and `gold_target_in_first_6` (`1.0 / 1.0 / 1.0`) |
+| Large local mixed corpus (private, `local-only/`) | 58,313-row catalog + 1,216,919-row price table + service prose: `bridge_match_ms = 12.1 ms`, `consult_with_bridge_ms = 290.6 ms`, zero internal leakage under `customer`, `sku=[REDACTED_KEY]` while keeping `department=SANITARI`, PII redacted in `untrusted_external` queue |
+| Portable archive (`python pack.py`) | Built `dist/atlas.pyz` (`636,478` bytes) + LF `dist/SHA256SUMS` |
+| Public-file audit (`scripts/audit_public.py`) | `93 files checked`, `0 failures` |
 
 ## Not run / not established
 
-- GitHub Actions had not run on this commit when this record was written.
-  macOS is therefore unverified for 0.4, and Linux was checked on one local
-  distribution, not on the CI image.
-- The new MCP tools with the official SDK client or any MCP host; only raw
-  JSON-RPC was exercised. Protocol revision 2026-07-28.
-- A reading made by an agent in a real host from the generated AGENTS.md
-  alone. The reading on the real collection was made by the model that wrote
-  the feature, driving the command line; it shows that the loop runs end to
-  end, not that another agent follows it unaided.
-- The owner's judgement of the three insights recorded on that collection:
-  the insight test of EVALUATION.md stops at its second step.
-- Extraction quality under a lens (recall, precision, agreement between two
-  readings), and answer quality with and without the overview.
-- `overview` and `study` latency above a few hundred facts; lenses read by
-  several agents at once.
-- Peak memory on Windows (the benchmark script reads it only where
-  `resource` exists).
-- The HTML graph and the Obsidian vault were not re-checked: nothing in them
-  changed except the edges that wikilinks now add.
-- Held-out answer-quality A/B experiments or independent edge annotation.
-- Corpora above 65,000 passages; real (non-generated) documents at scale.
-- Exhaustive adversarial-parser or interruption testing.
-
-Benchmark corpora are generated by `scripts/benchmark.py` and were written with
-the engine. Follow [EVALUATION.md](EVALUATION.md) for the next study.
+- Remote GitHub Actions CI (`ubuntu-latest`, `windows-latest`, `macos-latest`)
+  has not yet run on the `0.5.0` commits (local commits not yet pushed).
+- End-to-end LLM answer-quality A/B experiments across independent unseen
+  corpora and multiple agent hosts remain future evaluation work (see
+  [EVALUATION.md](EVALUATION.md)).
+- Multi-client live MCP host verification beyond raw JSON-RPC and the Python
+  client.

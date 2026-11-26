@@ -4,16 +4,25 @@
 
 The user gives an agent the repository link. The agent then:
 
-1. Gets the tool and checks the runtime.
-2. Asks where the documents are (existing folder, new one, or the demo).
+1. Gets the tool and checks the runtime (`doctor`).
+2. Asks where the documents are (existing folder, new one, or the demo). If an
+   existing folder is given, runs `doctor --source "FOLDER"` and installs
+   `pypdf==6.21.1` automatically when `.pdf` files are present and `pypdf` is
+   missing.
 3. Agrees a workspace folder next to the documents and creates it.
-4. Reports what was indexed and what could not be read.
-5. Collects the answer rules, or the choice of defaults.
+4. Runs `doctor --workspace` to report prose + tabular coverage, twins,
+   non-executing `candidate_notices`, and asks the single audience fork
+   (*solo*, *team*, or *external/multi-role*) to scaffold optional `roles/*.toml`
+   and verify them with `role preview`.
+5. Collects the answer rules (`RULES.md` and optional role voices), or the choice of defaults.
 6. Collects guidance for the root and for each folder that needs its own
-   procedure, saves it and reads it back.
-7. Answers one real question with `consult`, citing what it read, and shows
-   the map of the collection (`overview`, also in `_atlas/panorama.md`).
-8. Tells the user how to open the workspace for everyday use.
+   procedure (`--author NAME`, never `agent`), saves it and reads it back.
+7. Answers one real question with `consult` (and `table query` if applicable),
+   citing what it read, and shows the map of the collection (`overview`,
+   `_atlas/panorama.md`, `_atlas/visuals/graph.html`).
+8. Tells the user how to open the workspace for everyday use, plus persistent
+   MCP (`serve --workspace PATH [--role NAME]`), `SynapseClient` for custom/voice
+   harnesses, and offline calibration (`examples/skills/synapse-calibrate/SKILL.md`).
 
 `python atlas.py doctor --workspace PATH` reports which of these are done and
 the single next step, so the flow can be resumed by any agent in any session.

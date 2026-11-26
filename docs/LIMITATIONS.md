@@ -11,14 +11,27 @@
   not a self-contained binary; use the portable executable when transferring.
 - Normalized text and bounded passages are stored locally. This is indexing and
   segmentation, even though embeddings and model-based rewrites are absent.
-- Lexical search does not translate, understand all paraphrases or prove absence.
+- Lexical search does not translate, understand unseen zero-shot paraphrases, or
+  prove absence. Confirmed `bridges` deterministically close recurring vocabulary
+  mismatches after human calibration, but do not replace dense semantic
+  embeddings for unseen cross-lingual prose queries.
+- `inventory()` uses strict `os.walk` error propagation: Synapse KB is designed
+  for scoped domain/document folders rather than scanning an entire OS root drive
+  containing protected system directories.
+- Consultation roles (`roles/*.toml`) provide engine-enforced confidentiality
+  when callers interact exclusively through an isolated boundary (`serve --role`
+  MCP server or `SynapseClient` without host shell/filesystem access). In a local
+  shell session with direct filesystem access, CLI `--role` is a cooperative
+  guardrail (see [SECURITY.md](../SECURITY.md)).
+- Author/status fields are recorded labels in the local journal, not
+  cryptographic authentication. Refusing `--author agent` prevents accidental
+  autonomous policy writes, not a hostile local user with write access.
 - Dependency detection is heuristic, with English/Italian cue patterns. False
   positives, missing edges and context mistakes are possible. No language-complete
   or cross-domain quality guarantee exists.
-- “Self-evolving” means that attributed observations can accumulate. It does not
-  mean that the agent learns verified rules or may rewrite authoritative policy.
-- Author/status fields are labels, not authenticated identities or access control.
-  Host and filesystem permissions are the security boundary.
+- “Self-evolving” means that attributed observations and inert review flags can
+  accumulate for offline human calibration (`calibrate`). It does not mean that
+  the agent learns verified rules automatically or rewrites authoritative policy.
 - A binding survives a source change only where the annotated text is unchanged.
   Proposals for changed text rank by word overlap; the change flags are word
   lists and can miss a reversal expressed differently. Passages annotated with

@@ -2013,6 +2013,7 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                 continue
             direct_tables.add(tm['name'].casefold())
             display_cols = [c['col_name'] for c in cols[:6]]
+            filter_cols = [c['col_name'] for c in cols if c['is_filterable']][:6]
             compact = [{c: clean(str(r[c]), 90) for c in display_cols} | {'_row': r['_rowid_src']} for r in sample_rows]
             q_used = probe_query_text if tm['fts_table'] else query
             q_escaped = q_used.replace('"', '\\"')
@@ -2020,6 +2021,8 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                 'table': tm['name'],
                 'source_path': tm['source_path'],
                 'row_count': tm['row_count'],
+                'columns': [c['col_name'] for c in cols[:10]],
+                'filterable_columns': filter_cols,
                 'match_mode': mode,
                 'sample_rows': compact,
                 'command': f'table query {tm["name"]} "{q_escaped}"',
@@ -2451,6 +2454,11 @@ def format_probe(hits: list[dict]) -> str:
     lines = ['[TABULAR MATCHES — structured rows in tables.sqlite; run the table command for exact filters/counts]']
     for h in hits:
         lines.append(f'- {h["table"]} ({h["row_count"]} rows, {h["source_path"]}, {h["match_mode"]})  →  {h["command"]}')
+        fcols = h.get('filterable_columns') or []
+        cols = h.get('columns') or []
+        if cols:
+            hint = 'columns: ' + ', '.join(cols[:8]) + (f'  |  --where cols: {", ".join(fcols[:5])}' if fcols else '')
+            lines.append('    ' + hint)
         for row in h['sample_rows'][:3]:
             parts = [f'{k}={v}' for k, v in row.items() if k != '_row' and v not in ('', None)]
             lines.append('    row ' + str(row['_row']) + ': ' + clean(' | '.join(parts), 180))

@@ -12,7 +12,16 @@ and that an automatic observation can be found and revoked.
 python pack.py
 python -m unittest discover -v
 python scripts/evaluate_demo.py
+python scripts/benchmark_rag.py --markdown
 ```
+
+`scripts/benchmark_rag.py` adds a reproducible offline structural comparison
+between Synapse KB v0.5 and a flat-chunk TF-IDF cosine top-3 baseline across
+five synthetic tasks (cross-file exception recovery, whole-collection counting,
+relational tabular SQL filtering + `outside_filter`, role-isolated canary leak
+prevention, and vocabulary mismatch before/after a confirmed `bridge`). It
+measures deterministic retrieval structure with zero LLM calls, not end-to-end
+model answer quality or dense multilingual embedding recall.
 
 For the view from above the suite checks, on a synthetic diary and wiki: each
 census extractor; that counts equal the rows listed; that every listed row is

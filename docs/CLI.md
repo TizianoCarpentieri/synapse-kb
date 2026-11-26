@@ -10,7 +10,7 @@ workspace, use its `python atlas.py` launcher. For advanced existing Atlas layou
 | English | Italian | Purpose |
 |---|---|---|
 | init | inizia | New empty workspace, external source folder or demo |
-| doctor | doctor | Python, FTS5, optional pypdf; with `--workspace`, setup progress and next step |
+| doctor | doctor | Python, FTS5, optional pypdf; with `--source`, pre-check PDFs; with `--workspace`, setup progress & discovery |
 | build | prepara | Index a source directory, optionally with --output |
 | update | aggiorna | Reuse workspace configuration and rebuild graph |
 | consult | consulta | Search, read the matching sections, related evidence, guidance and tabular matches in one call |

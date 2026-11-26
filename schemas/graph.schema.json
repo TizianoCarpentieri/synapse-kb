@@ -1,14 +1,21 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Synapse KB graph snapshot, draft 1",
+  "title": "Synapse KB governance & knowledge-graph snapshot, draft 2",
   "type": "object",
-  "required": ["schema", "edition", "macro", "micro", "notice"],
+  "required": ["schema", "edition", "macro", "micro", "governance", "tables", "roles", "graph_analytics", "section_graph", "notice"],
   "properties": {
-    "schema": {"const": "synapse-kb-graph-1"},
+    "schema": {"const": "synapse-kb-graph-2"},
     "edition": {"type": "string"},
+    "generated_at": {"type": "string"},
+    "active_role": {"type": ["object", "null"]},
     "notice": {"type": "string"},
     "macro": {"$ref": "#/$defs/graph"},
-    "micro": {"$ref": "#/$defs/graph"}
+    "micro": {"$ref": "#/$defs/graph"},
+    "governance": {"type": "object"},
+    "tables": {"type": "object"},
+    "roles": {"type": "array", "items": {"type": "object"}},
+    "graph_analytics": {"type": "object"},
+    "section_graph": {"type": "object"}
   },
   "$defs": {
     "graph": {

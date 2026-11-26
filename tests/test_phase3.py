@@ -8,10 +8,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from unittest import mock
+
 from atlas_core import (
     bridges,
     calibrate,
     cli,
+    client as client_mod,
     consult as consult_mod,
     events,
     guides,
@@ -512,6 +515,69 @@ class Phase3EndToEndTests(unittest.TestCase):
         self.assertIn('--since-update', body)
         self.assertIn('untrusted_external', body)
         self.assertIn('--author', body)
+
+    def test_synapse_client_probe_columns_and_smart_pdf_doctor(self):
+        # 1. Richer `tables.probe` returns columns + filterable_columns for 1-shot consult ergonomics
+        probe_hits = tables.probe(self.index, 'Shower Enclosures')
+        self.assertTrue(probe_hits)
+        self.assertIn('department', probe_hits[0]['columns'])
+        self.assertIn('department', probe_hits[0]['filterable_columns'])
+        txt = tables.format_probe(probe_hits)
+        self.assertIn('--where cols:', txt)
+
+        # 2. In-process `SynapseClient` for custom / STT-LLM-TTS harnesses enforces role boundary & tools_schema
+        self._enable_telemetry()
+        kb = client_mod.SynapseClient(self.work, role='customer', session_id='voice-call-1')
+        self.assertTrue(kb.is_readonly)
+        self.assertIn('Polite customer support', kb.system_guidance())
+        tool_names = {t['name'] for t in kb.tools_schema()}
+        self.assertIn('consult', tool_names)
+        self.assertIn('table_query', tool_names)
+        self.assertIn('flag_for_review', tool_names)
+        self.assertNotIn('annotate', tool_names)
+        with self.assertRaises(AtlasError):
+            kb.call_tool('annotate', {'text': 'nope'})
+
+        res = kb.call_tool('consult', {'query': 'ZQ88SECRET'})
+        self.assertEqual(res['passages'], [])
+        self.assertNotIn('ZQ88SECRET', json.dumps(res['passages']))
+
+        tq = kb.call_tool('table_query', {'table': 'products', 'where': ['department=BATHROOM'], 'limit': 3})
+        self.assertEqual(tq['returned'], 3)
+        fl = kb.call_tool('flag_for_review', {'reason': 'missing_info', 'topic': 'voice test user@a.it'})
+        self.assertEqual(fl['trust'], 'untrusted_external')
+        self.assertIn('[EMAIL]', fl['topic'])
+        usage_rows = telemetry.read_usage(self.index)
+        self.assertTrue(any(r['session_id'] == 'voice-call-1' and r['command'] == 'table_query' for r in usage_rows))
+
+        # 3. `doctor --source` pre-checks PDFs and flags `pypdf_install_needed` when pypdf is absent
+        pdf_dir = self.root / 'pdf_folder'
+        pdf_dir.mkdir()
+        (pdf_dir / 'manual.pdf').write_bytes(b'%PDF-1.4\n%%EOF\n')
+        doc_ok = _run_cli(['doctor', '--source', str(pdf_dir)])
+        self.assertEqual(doc_ok['source_check']['pdf_count'], 1)
+        with mock.patch.dict('sys.modules', {'pypdf': None}):
+            doc_miss = workspace.doctor(source=pdf_dir)
+        self.assertFalse(doc_miss['pdf_available'])
+        self.assertTrue(doc_miss['source_check']['pypdf_install_needed'])
+        self.assertIn('pypdf==6.21.1', doc_miss['source_check']['install_command'])
+
+    def test_reproducible_rag_benchmark_script(self):
+        import importlib.util
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'benchmark_rag.py'
+        spec = importlib.util.spec_from_file_location('benchmark_rag', script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        out = mod.run_benchmark(catalog_rows=300)
+        t = out['tasks']
+        self.assertEqual(t['1_cross_file_exceptions']['synapse_recall'], 1.0)
+        self.assertLess(t['1_cross_file_exceptions']['flat_rag_top3_recall'], 0.5)
+        self.assertTrue(t['2_whole_collection_count']['synapse_exact_with_provenance'])
+        self.assertTrue(t['3_relational_tabular_sql']['synapse_exact_and_outside_filter_honest'])
+        self.assertEqual(t['4_role_confidentiality']['synapse_customer_role_leaks'], 0)
+        self.assertGreater(t['4_role_confidentiality']['flat_rag_unfiltered_leaks'], 0)
+        self.assertFalse(t['5_vocabulary_mismatch_honest_check']['synapse_zero_shot_before_bridge'])
+        self.assertTrue(t['5_vocabulary_mismatch_honest_check']['synapse_after_confirmed_bridge'])
 
 
 if __name__ == '__main__':

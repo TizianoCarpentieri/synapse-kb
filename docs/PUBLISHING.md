@@ -10,9 +10,9 @@ publication is part of this preparation. GitHub credentials are not stored here.
 - Confirm that MIT is the intended license and that the reusable code can be
   released under it. Third-party license notices must remain intact.
 - Review README wording and the [limitations](LIMITATIONS.md). Suggested About:
-  **Local dependency graphs and shared evidence memory for LLM agents.
-  Navigate document corpora through exceptions and prerequisites—without
-  embeddings or full-corpus LLM rewrites.**
+  **Local evidence engine for LLM agents: dependency graphs, streaming SQL over
+  1M+ row tables, zero-leak consultation roles, and human-approved offline
+  calibration — no vector DB required.**
 - Run the checks below and review all Git-visible files. Workspaces, indexes,
   excerpts, local reports and generated artifacts are ignored.
 - Check the commit author. Use your own GitHub-verified or GitHub noreply email.

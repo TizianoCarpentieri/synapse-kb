@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.5.0 — 2026-11-26
+
+Complete multi-structure, multi-role, and offline-calibrated release implementing
+[docs/DESIGN_V05.md](docs/DESIGN_V05.md) across three phases plus low-latency
+in-process SDK and comparative benchmark:
+
+- **Phase 1 — Streaming tabular engine, document hygiene & filter honesty:**
+  - Dedicated `_atlas/tables.sqlite` ingestor (`atlas_core/tables.py`) for large
+    `.csv`, `.tsv` and `.xlsx` files (`>= 200` rows or `>= 512 KiB`, plus
+    relational sibling tables) with verbatim raw cell text, validated numeric
+    and ISO-date shadow columns, Excel serial-date & spilled shared-strings
+    streaming, filter-aware FTS5/B-tree query planning, inferred candidate joins,
+    and content-addressed row anchors (`table:NAME#KEY=VAL`).
+  - Bilingual `table`/`tabella` CLI (`list`, `schema`, `query`, `count`) and MCP
+    tools (`table_list`, `table_schema`, `table_query`, `table_count`), plus
+    federated `consult` probes (including compact filterable column hints) and
+    `overview` table summaries.
+  - Stratified PDF/text cross-format twin detection (`prefer_text_twins`),
+    conservative heuristic `.txt` headings (`origin = euristica`) layered over
+    bounded passages, and non-executing inline `candidate_notice` detection.
+  - Universal `outside_filter` check ("0 conjunctive in filter -> N elsewhere
+    allowed") across scoped prose search and filtered tabular queries/counts.
+- **Phase 2 — Consultation roles, zero-leak isolation & CTO governance console:**
+  - Optional `WORKSPACE/roles/<name>.toml` policies (`external`, `team`, `admin`
+    presets) enforcing `readonly` mutation blocking, POSIX `[visibility]` globs,
+    `[exposure]` (`notes`, `precedents`, `readings`, `workspace_guides`,
+    `allow_guides`, `events`), and role voice/rules (`role`/`ruolo` CLI +
+    `role preview` + immutable `serve --role NAME` MCP binding).
+  - Zero side-channel leakage across `dependencies`, `memory.related`, `census`,
+    `completeness`, `tables`, MCP `tools`/`resources`, and uniform `Not found`
+    errors.
+  - Offline governance & knowledge-graph console (`viewer.html`, schema
+    `synapse-kb-graph-2`) with Overview & Coverage, interactive 1-hop/2-hop
+    Ego-Graph Explorer, deterministic PageRank hubs/clusters, Tabular Catalog,
+    Role Security switcher, Obsidian `Tables/` notes, and physically filtered
+    `export --role NAME --output DIR`.
+  - Adaptive 1-fork `doctor --workspace` discovery and `doctor --source PATH`
+    pre-flight PDF check (`pypdf_install_needed`).
+- **Phase 3 — Lexical bridges, redacted telemetry, review queue & `calibrate`:**
+  - `atlas_core/bridges.py`: `bridges` + `bridges_fts` in `atlas.sqlite` backed
+    up to `_atlas/bridges.json` (`uid` content-addressed, monotone `revoked`),
+    supporting `terms`, `path`, `section`, and `table_filter` targets, whole-
+    expression role-visible matching tagged `via: bridge #<id>` without starving
+    exact conjunctive matches, and structural target tracking across `update`.
+  - `atlas_core/telemetry.py`: opt-in `_atlas/usage.jsonl` (`[telemetry]` in
+    `atlas.toml`, bounded by entries/days/MiB) with deterministic PII & high-
+    cardinality key scrubbing, plus strictly inert `_atlas/review_queue.jsonl`
+    written under `.telemetry.lock` from mechanical friction, rate-limited
+    `flag_for_review` (`readonly` tagged `trust = "untrusted_external"`,
+    working even when telemetry is off), and manual `flag`/`segnala`.
+  - `atlas_core/calibrate.py`: deterministic `calibrate inspect` (and
+    `--since-update`) writing `_atlas/calibrazione.md`, human-approved
+    `calibrate approve` / `reject` / `apply` enforcing named `--author` (never
+    `"agent"`) on `guides/`, `roles/`, `RULES.md`, and confirmed bridges,
+    bilingual CLI + MCP parity, and portable skill at
+    `examples/skills/synapse-calibrate/SKILL.md`.
+- **In-process Python SDK & reproducible RAG benchmark:**
+  - `atlas_core/client.py` (`SynapseClient`) for low-latency custom agent and
+    voice (`STT -> LLM -> TTS`) harnesses with immutable role binding and
+    `tools_schema()` / `call_tool()`.
+  - `scripts/benchmark_rag.py` comparing Synapse KB v0.5 against a flat-chunk
+    cosine RAG baseline across five domain-agnostic tasks.
+
 ## 0.4.0a1 — prepared 2026-11-15, not yet published
 
 Questions about the whole collection ("how many", "which ones", "all those

@@ -1,6 +1,6 @@
 # Synapse KB v0.5 Design Specification
 
-Status: Draft for review (builds on commit `37c41df`, `0.4.0a1` + case precedents).
+Status: Implemented in `0.5.0` (Phases 1–3 complete, plus in-process `SynapseClient` and reproducible `scripts/benchmark_rag.py`).
 
 ## Motivation
 

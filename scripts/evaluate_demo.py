@@ -7,8 +7,9 @@ import time
 
 BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
-from atlas_core import overview, readings
+from atlas_core import bridges, calibrate, overview, readings, roles, tables, telemetry
 from atlas_core.cli import update
+from atlas_core.client import SynapseClient
 from atlas_core.common import AtlasError
 from atlas_core.consult import consult
 from atlas_core.index import connect, reference
@@ -68,14 +69,31 @@ def evaluate():
         by_product = readings.inventory(index, 'rules', 'limit', by='product')
         read = (refused and by_product['reading']['complete'] and
                 [(g['value'], g['subjects']) for g in by_product['groups']] == [('Orion', 1)])
+        # v0.5 smoke checks: roles isolation, lexical bridge, inert flag + calibrate, and in-process SynapseClient
+        roles.init_role(index, 'external_demo', preset='external', exclude=['updates/**'], author='DemoOwner')
+        client_ext = SynapseClient(work, role='external_demo')
+        ext_res = client_ext.consult('Orion return window')
+        role_isolated = not any('updates/' in str(it) for it in (ext_res.get('related') or {}).get('items', []))
+        bridges.add_bridge(index, 'engrave refund', 'terms', 'custom-engraved', status='confirmed', author='DemoOwner')
+        br_res = consult(index, 'engrave refund', as_json=True)
+        bridge_hit = any(p.get('via') == 'bridge #1' for p in br_res['passages'])
+        flag_res = client_ext.flag('missing warranty card for test@example.com', reason='missing_info')
+        cal_res = calibrate.inspect(index)
+        v05_ok = (
+            role_isolated and bridge_hit
+            and flag_res['trust'] == 'untrusted_external'
+            and '[EMAIL]' in flag_res['topic']
+            and cal_res['stats']['open_queue_items'] >= 1
+        )
         return {'kind': 'synthetic retrieval smoke test', 'llm_calls': 0,
                 'sources': built['fonti'], 'passages': built['passaggi'],
                 'heuristic_edges': built['dependencies']['edges_total'], 'cases': results,
                 'automatic_note_visible': visible, 'revocation_effective': removed,
                 'counting_question_gets_a_verified_count': counted,
                 'reading_refuses_words_not_in_the_passage_and_reports_coverage': read,
+                'v05_roles_bridges_flag_calibrate_client': v05_ok,
                 'seconds': round(time.perf_counter() - start, 3),
-                'passed': all(r['expected_target_in_top_6'] for r in results) and visible and removed and counted and read,
+                'passed': all(r['expected_target_in_top_6'] for r in results) and visible and removed and counted and read and v05_ok,
                 'does_not_measure': ['answer correctness', 'precision on unseen corpora', 'real agent adherence',
                                      'latency at scale', 'whether a reader extracts the right facts']}
 

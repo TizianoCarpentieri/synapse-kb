@@ -33,6 +33,7 @@ def parser():
     c.add_argument('--no-build', action='store_true')
     c = sub.add_parser('doctor', help='Check the runtime; with --workspace, show setup progress and the next step.')
     c.add_argument('--workspace', type=Path)
+    c.add_argument('--source', type=Path, help='Pre-check a source folder for PDFs before init (reports if pypdf install is needed).')
     aliases = {'prepara': ['build'], 'aggiorna': ['update'], 'esplora': ['explore'],
                'cerca': ['search'], 'leggi': ['read'], 'stato': ['status'],
                'esporta': ['export'], 'annota': ['annotate'], 'collega': ['link'],
@@ -300,7 +301,7 @@ def get_index(args):
 
 def run(args):
     if args.command == 'doctor':
-        return doctor(args.workspace)
+        return doctor(args.workspace, source=getattr(args, 'source', None))
     if args.command in ('init', 'inizia'):
         work = init_workspace(args.workspace, args.source, args.demo, args.rules_file, args.profile, args.exclude, args.empty)
         result = {'workspace': str(work), 'next': 'Run doctor --workspace on this folder: it names the next setup step. '

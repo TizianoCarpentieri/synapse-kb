@@ -244,10 +244,14 @@ in a branch, the user edits its guide: `guide "FOLDER" --set "text"`.
 
 ## Bounds
 
-Run `update` after the user changes documents. Synapse KB makes no model or
-network calls; the text it returns to you may be sent to your model provider.
-Indexes, graphs and notes contain source material: keep them out of public Git.
-Back up this whole folder.
+Run `update` after the user changes documents (then optionally
+`calibrate inspect --since-update` to review affected bridges, guides and
+notes). For low-latency multi-turn or custom/voice harnesses (`STT -> LLM -> TTS`),
+prefer the persistent MCP server (`python atlas.py serve --workspace . [--role NAME]`)
+or `atlas_core.client.SynapseClient` in-process over repeated shell invocations.
+Synapse KB makes no model or network calls; the text it returns to you may be
+sent to your model provider. Indexes, graphs, usage logs and notes contain
+source material: keep them out of public Git. Back up this whole folder.
 '''
 
 
@@ -309,8 +313,21 @@ def setup_state(path):
         step('documents indexed', built and data['fonti'], f"{len(data['fonti'])} sources",
              'Put documents in the source folder named in atlas.toml, then run: update.')
         if built and data['fonti']:
+            pdf_missing = [s['path'] for s in data['fonti'] if s['status'] not in ACCOUNTED_STATES and s['path'].lower().endswith('.pdf')]
+            try:
+                import pypdf  # noqa: F401
+                has_pdf_lib = True
+            except ImportError:
+                has_pdf_lib = False
+            if pdf_missing and not has_pdf_lib:
+                todo_extract = (
+                    f'{len(pdf_missing)} PDF file(s) could not be extracted because pypdf is not installed. '
+                    'Run: python -m pip install "pypdf==6.21.1", then run: update.'
+                )
+            else:
+                todo_extract = 'Tell the user which files were not read and why (status --json; PDF needs pypdf, scans need OCR).'
             step('extraction complete', not missing, f'{len(missing)} not extracted' + (': ' + ', '.join(missing[:5]) if missing else ''),
-                 'Tell the user which files were not read and why (status --json; PDF needs pypdf, scans need OCR).')
+                 todo_extract)
         rules = (path / 'RULES.md').read_text(encoding='utf-8') if (path / 'RULES.md').is_file() else ''
         step('answer rules', rules and rules != DEFAULT_RULES, 'RULES.md ' + ('customised' if rules != DEFAULT_RULES else 'still the default'),
              'Ask the user for role, audience, answer style, citation needs and which sources win a conflict; write them to RULES.md. '
@@ -331,7 +348,24 @@ def setup_state(path):
             'folder with their agent.'}
 
 
-def doctor(workspace=None):
+def _scan_source_pdf_hint(source: Path) -> dict:
+    src = Path(source).expanduser().resolve()
+    if not src.is_dir():
+        raise AtlasError('Source folder does not exist: ' + str(src))
+    pdfs = []
+    for current, dirs, names in os.walk(src, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in {'.git', '.venv', 'venv', 'node_modules', '__pycache__', '_atlas', '.atlas'}]
+        for name in names:
+            if name.lower().endswith('.pdf'):
+                pdfs.append((Path(current) / name).relative_to(src).as_posix())
+                if len(pdfs) >= 500:
+                    break
+        if len(pdfs) >= 500:
+            break
+    return {'source': str(src), 'pdf_count': len(pdfs), 'pdf_count_capped': len(pdfs) >= 500, 'sample_pdfs': pdfs[:10]}
+
+
+def doctor(workspace=None, source=None):
     with sqlite3.connect(':memory:') as db:
         db.execute('CREATE VIRTUAL TABLE probe USING fts5(body)')
     try:
@@ -343,6 +377,12 @@ def doctor(workspace=None):
               'fts5': True, 'pypdf': pdf, 'engine_network_calls': 0,
               'pdf_available': pdf is not None,
               'notice': 'The LLM host has its own data policy. This command does not test its privacy or AGENTS loading.'}
+    if source is not None:
+        scan = _scan_source_pdf_hint(source)
+        scan['pypdf_install_needed'] = bool(scan['pdf_count'] > 0 and pdf is None)
+        if scan['pypdf_install_needed']:
+            scan['install_command'] = 'python -m pip install "pypdf==6.21.1"'
+        result['source_check'] = scan
     if workspace is not None:
         result['setup'] = setup_state(workspace)
         idx = Path(workspace).resolve() / '_atlas'
