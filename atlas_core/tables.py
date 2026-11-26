@@ -30,7 +30,7 @@ from .extract import R, S, archive, encoding as detect_encoding, relationships, 
 
 TABLES_DB = 'tables.sqlite'
 SCHEMA_VERSION = '1'
-TABULAR_EXTS = frozenset({'.csv', '.tsv', '.xlsx'})
+TABULAR_EXTS = frozenset({'.csv', '.tsv', '.xlsx', '.xls'})
 DEFAULT_MIN_ROWS = 200
 DEFAULT_MIN_BYTES = 512 * 1024
 MAX_FILTER_DISTINCT = 500
@@ -313,6 +313,36 @@ def _peek_xlsx_exceeds(path: Path, min_rows: int) -> bool:
     return False
 
 
+def _peek_xls_exceeds(path: Path, min_rows: int) -> bool:
+    """Fast bounded check for legacy `.xls` when optional `xlrd` is installed."""
+    try:
+        import xlrd
+    except ImportError:
+        return False
+    try:
+        book = xlrd.open_workbook(str(path), on_demand=True)
+        try:
+            for sname in book.sheet_names():
+                sh = book.sheet_by_name(sname)
+                exceeds = sh.nrows > min_rows + 5
+                book.unload_sheet(sname)
+                if exceeds:
+                    return True
+        finally:
+            book.release_resources()
+    except Exception:
+        return False
+    return False
+
+
+def _iter_xls_sheet_rows(book, sheet):
+    from .extract import _xls_cell_str
+    for ridx in range(sheet.nrows):
+        dense = [_xls_cell_str(sheet.cell(ridx, cidx), book.datemode) for cidx in range(sheet.ncols)]
+        if any(c.strip() for c in dense):
+            yield ridx + 1, dense
+
+
 def select_tabular(files: list[tuple[Path, str]], config: dict | None = None) -> set[str]:
     """Decide which inventory files route to `tables.sqlite` instead of prose chunking."""
     cfg = tabular_config(config)
@@ -347,6 +377,13 @@ def select_tabular(files: list[tuple[Path, str]], config: dict | None = None) ->
         elif suffix == '.xlsx':
             if size >= cfg['min_bytes'] or _peek_xlsx_exceeds(path, cfg['min_rows']):
                 selected.add(relative)
+        elif suffix == '.xls':
+            try:
+                import xlrd  # noqa: F401
+                if size >= cfg['min_bytes'] or _peek_xls_exceeds(path, cfg['min_rows']):
+                    selected.add(relative)
+            except ImportError:
+                pass  # Routed to extract.xls so missing-xlrd guidance is reported cleanly.
 
     # Promote small relational lookup/dimension CSVs sitting alongside a large CSV
     # in the same folder when they share a non-generic key column header.
@@ -1045,6 +1082,49 @@ def ingest_source(index: Path, path: Path, source_path: str, source_sha: str,
                             '', 'xlsx', full_sample, _sheet_data(), sheet_warnings,
                         )
                         results.append(res)
+        elif suffix == '.xls':
+            try:
+                import xlrd
+            except ImportError:
+                raise AtlasError('Estrattore XLS assente. Installare: python -m pip install "xlrd==2.0.1"')
+            book = xlrd.open_workbook(str(path), on_demand=True)
+            try:
+                snames = book.sheet_names()
+                multi_sheet = len(snames) > 1
+                for sname in snames:
+                    sheet = book.sheet_by_name(sname)
+                    head_rows, sample = [], []
+                    for rnum, dense in _iter_xls_sheet_rows(book, sheet):
+                        if len(head_rows) < 15:
+                            head_rows.append((rnum, dense))
+                        else:
+                            sample.append(dense)
+                            if len(sample) >= 1000:
+                                break
+                    if not head_rows:
+                        book.unload_sheet(sname)
+                        continue
+                    h_idx = _pick_header_index(head_rows)
+                    header_row, raw_headers = head_rows[h_idx]
+                    sheet_warnings = list(warnings)
+                    if h_idx > 0:
+                        sheet_warnings.append(f'Sheet "{sname}": skipped {h_idx} title/banner row(s) before header row {header_row}.')
+                    full_sample = [r for _, r in head_rows[h_idx + 1:]] + sample
+                    tname = _table_name_for(tdb, source_path, sname if multi_sheet else '')
+
+                    def _xls_data(b=book, sh=sheet, hrow=header_row):
+                        for rn, d in _iter_xls_sheet_rows(b, sh):
+                            if rn > hrow:
+                                yield rn, d
+
+                    res = _ingest_stream(
+                        tdb, tname, source_path, source_sha, sname, raw_headers, header_row,
+                        '', 'xls', full_sample, _xls_data(), sheet_warnings,
+                    )
+                    results.append(res)
+                    book.unload_sheet(sname)
+            finally:
+                book.release_resources()
         else:
             raise AtlasError('Unsupported tabular extension: ' + suffix)
         tdb.commit()

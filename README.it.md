@@ -9,8 +9,8 @@ vettoriali, senza embedding obbligatori e senza chiamate LLM durante
 l'indicizzazione.
 
 **Versione `0.5.0`** · Solo Python 3.11+ standard library, SQLite/FTS5 e
-`pypdf` opzionale. Zero dipendenze ML, zero chiamate di rete del motore, zero
-CDN.
+`pypdf` / `xlrd` opzionali. Zero dipendenze ML, zero chiamate di rete del motore,
+zero CDN.
 
 [English](README.md) · [Setup guidato](docs/ONBOARDING.md) ·
 [Comandi](docs/CLI.md) · [Specifica v0.5](docs/DESIGN_V05.md) ·
@@ -55,8 +55,8 @@ Dai questo prompt a qualsiasi agente con accesso a terminale e file:
 L'agente esegue tutto una domanda alla volta:
 1. Clona lo strumento e controlla Python 3.11+ / FTS5 (`doctor`).
 2. Ti chiede la cartella dei documenti, verifica con `doctor --source "CARTELLA"`
-   se ci sono PDF e **installa `pypdf==6.21.1` solo se serve** (senza che debba
-   ricordartelo tu).
+   se ci sono `.pdf` o `.xls` legacy e **installa `pypdf==6.21.1` / `xlrd==2.0.1`
+   solo se servono** (senza che debba ricordartelo tu).
 3. Crea un **workspace separato** accanto ai documenti, senza mai spostarli né
    modificarli.
 4. Indicizza prosa + tabelle grandi in streaming (`tables.sqlite`), segnala

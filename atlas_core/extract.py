@@ -4,6 +4,9 @@ from __future__ import annotations
 import ast
 import codecs
 import csv
+from datetime import datetime
+from email import policy as email_policy
+from email.parser import BytesParser
 import io
 import json
 import posixpath
@@ -24,7 +27,7 @@ REL = '{http://schemas.openxmlformats.org/package/2006/relationships}'
 ODT = '{urn:oasis:names:tc:opendocument:xmlns:text:1.0}'
 ODTABLE = '{urn:oasis:names:tc:opendocument:xmlns:table:1.0}'
 CODE = set('.py .pyi .js .jsx .mjs .cjs .ts .tsx .java .c .h .cc .cpp .hpp .cs .go .rs .rb .php .sh .bash .ps1 .psm1 .r .swift .kt .scala .lua .sql .vue .svelte .dart .ex .exs .clj .jl'.split())
-BINARY = set('.png .jpg .jpeg .gif .webp .tif .tiff .bmp .ico .mp3 .mp4 .wav .mov .avi .exe .dll .so .dylib .pyc .class .zip .7z .rar .gz .tar .db .sqlite .sqlite3 .parquet .doc .xls .ppt .odg .rtf .woff .woff2 .ttf .pdfx .pyz'.split())
+BINARY = set('.png .jpg .jpeg .gif .webp .tif .tiff .bmp .ico .mp3 .mp4 .wav .mov .avi .exe .dll .so .dylib .pyc .class .zip .7z .rar .gz .tar .db .sqlite .sqlite3 .parquet .doc .ppt .odg .woff .woff2 .ttf .pdfx .pyz'.split())
 
 
 @dataclass
@@ -417,9 +420,254 @@ def epub(path, warnings):
             yield from html_stream([z.read(part).decode('utf-8')])
 
 
+_RTF_DESTINATIONS = frozenset({
+    'fonttbl', 'colortbl', 'stylesheet', 'info', 'pict', 'object', 'objdata',
+    'header', 'footer', 'headerl', 'headerr', 'headerf', 'footerl', 'footerr', 'footerf',
+    'listtable', 'listoverridetable', 'revtbl', 'rsidtbl', 'generator', 'xmlnstbl',
+    'datastore', 'themedata', 'colorschememapping', 'latentstyles', 'mmathPr',
+    'fldinst', 'bkmkstart', 'bkmkend', 'xe', 'tc', 'rxe', 'aftncn', 'ftncn',
+})
+_RTF_SPECIAL = {
+    'par': '\n', 'line': '\n', 'tab': '\t', 'row': '\n', 'cell': ' | ',
+    '~': '\u00a0', '-': '\u00ad', '_': '-',
+    'emdash': '\u2014', 'endash': '\u2013', 'bullet': '\u2022',
+    'lquote': '\u2018', 'rquote': '\u2019', 'ldblquote': '\u201c', 'rdblquote': '\u201d',
+}
+_RTF_TOKEN = re.compile(
+    r"\\([a-z]{1,32})(-?\d+)?[ ]?|\\'([0-9a-fA-F]{2})|\\([^a-zA-Z\r\n])|([{}])|\r\n|\r|\n|([^\\{}\r\n]+)"
+)
+
+
+def _rtf_to_text(raw: str) -> str:
+    """Pure-stdlib RTF control-word decoder skipping non-text destinations (fonts, styles, images)."""
+    out: list[str] = []
+    stack: list[tuple[int, bool]] = []
+    uc = 1
+    skip_group = False
+    ignorable = False
+    skip_chars = 0
+    codepage = 'cp1252'
+    hex_buf = bytearray()
+
+    def flush_hex():
+        if hex_buf:
+            out.append(hex_buf.decode(codepage, errors='replace'))
+            hex_buf.clear()
+
+    for m in _RTF_TOKEN.finditer(raw):
+        word, param, hex_val, esc, brace, text = m.groups()
+        if brace:
+            flush_hex()
+            if brace == '{':
+                stack.append((uc, skip_group))
+                ignorable = False
+            elif stack:
+                uc, skip_group = stack.pop()
+                ignorable = False
+            skip_chars = 0
+            continue
+        if hex_val:
+            if skip_group:
+                continue
+            if skip_chars > 0:
+                skip_chars -= 1
+                continue
+            hex_buf.append(int(hex_val, 16))
+            continue
+        flush_hex()
+        if esc:
+            if esc == '*':
+                ignorable = True
+            elif not skip_group:
+                if skip_chars > 0:
+                    skip_chars -= 1
+                elif esc in _RTF_SPECIAL:
+                    out.append(_RTF_SPECIAL[esc])
+                elif esc in ('\\', '{', '}'):
+                    out.append(esc)
+            continue
+        if word:
+            if word == 'ansicpg' and param:
+                try:
+                    cp = f'cp{int(param)}'
+                    codecs.lookup(cp)
+                    codepage = cp
+                except (ValueError, LookupError):
+                    pass
+            elif word == 'uc' and param is not None:
+                uc = max(0, min(16, int(param)))
+            elif word in _RTF_DESTINATIONS or ignorable:
+                skip_group = True
+            elif not skip_group:
+                if word == 'u' and param is not None:
+                    code = int(param)
+                    if code < 0:
+                        code += 65536
+                    if 0 <= code <= 0x10FFFF:
+                        try:
+                            out.append(chr(code))
+                        except ValueError:
+                            pass
+                    skip_chars = uc
+                elif word in _RTF_SPECIAL:
+                    out.append(_RTF_SPECIAL[word])
+            ignorable = False
+            continue
+        if text is not None:
+            ignorable = False
+            if skip_group:
+                continue
+            if skip_chars > 0:
+                if len(text) <= skip_chars:
+                    skip_chars -= len(text)
+                    continue
+                text = text[skip_chars:]
+                skip_chars = 0
+            out.append(text)
+    flush_hex()
+    joined = ''.join(out)
+    joined = re.sub(r'[ \t]+\n', '\n', joined)
+    joined = re.sub(r'\n{3,}', '\n\n', joined)
+    return joined.strip()
+
+
+def rtf(path: Path, warnings: list[str]):
+    if path.stat().st_size > 32 * 1024 * 1024:
+        raise AtlasError('File RTF oltre 32 MiB: estrazione non eseguita.')
+    raw = path.read_bytes().decode('latin-1')
+    if not raw.lstrip().startswith('{\\rtf'):
+        raise AtlasError('Intestazione RTF non valida: verificare l’originale.')
+    warnings.append('RTF: testo estratto dai comandi RTF; immagini, oggetti incorporati e impaginazione esclusi.')
+    text = _rtf_to_text(raw)
+    if text:
+        for para in text.split('\n'):
+            yield Piece(para + '\n')
+
+
+def eml(path: Path, warnings: list[str]):
+    if path.stat().st_size > 64 * 1024 * 1024:
+        raise AtlasError('File EML oltre 64 MiB: estrazione non eseguita.')
+    raw_bytes = path.read_bytes().replace(b'\r\r\n', b'\r\n')
+    msg = BytesParser(policy=email_policy.default).parsebytes(raw_bytes)
+    subject = clean(str(msg.get('subject') or path.stem), 300)
+    headers = []
+    for key in ('From', 'To', 'Cc', 'Date', 'Message-ID'):
+        val = msg.get(key)
+        if val:
+            headers.append(f'{key}: {clean(str(val), 400)}')
+    yield Piece(f'# {subject}\n', 1, subject, 'email', 'intestazione email')
+    if headers:
+        yield Piece('\n'.join(headers) + '\n\n', location='intestazione email')
+
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    attachments: list[str] = []
+
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        disp = (part.get_content_disposition() or '').lower()
+        ctype = (part.get_content_type() or 'application/octet-stream').lower()
+        fname = part.get_filename()
+        if disp == 'attachment' or (fname and ctype not in ('text/plain', 'text/html')):
+            attachments.append(f'{fname or "(senza nome)"} ({ctype})')
+            continue
+        if ctype == 'text/plain':
+            try:
+                content = part.get_content()
+            except Exception:
+                payload = part.get_payload(decode=True) or b''
+                content = payload.decode(part.get_content_charset() or 'utf-8', errors='replace')
+            if isinstance(content, str) and content.strip():
+                plain_parts.append(content)
+        elif ctype == 'text/html':
+            try:
+                content = part.get_content()
+            except Exception:
+                payload = part.get_payload(decode=True) or b''
+                content = payload.decode(part.get_content_charset() or 'utf-8', errors='replace')
+            if isinstance(content, str) and content.strip():
+                html_parts.append(content)
+
+    if plain_parts:
+        for idx, body in enumerate(plain_parts, 1):
+            yield Piece(body.rstrip() + '\n\n', location=f'corpo testo {idx}')
+    elif html_parts:
+        warnings.append('EML: solo corpo HTML disponibile; testo ripulito dai tag HTML.')
+        yield from html_stream(html_parts)
+
+    if attachments:
+        warnings.append(f'EML: {len(attachments)} allegato/i elencato/i per nome ma non estratto/i.')
+        yield Piece('## Allegati\n', 2, 'Allegati', 'email', 'allegati')
+        yield Piece('\n'.join(f'- {a}' for a in attachments) + '\n', location='allegati')
+
+
+def _xls_cell_str(cell, datemode: int) -> str:
+    import xlrd
+    ctype, val = cell.ctype, cell.value
+    if ctype == xlrd.XL_CELL_EMPTY or ctype == xlrd.XL_CELL_BLANK:
+        return ''
+    if ctype == xlrd.XL_CELL_DATE:
+        try:
+            tup = xlrd.xldate_as_tuple(val, datemode)
+            if tup[3:] == (0, 0, 0):
+                return f'{tup[0]:04d}-{tup[1]:02d}-{tup[2]:02d}'
+            return f'{tup[0]:04d}-{tup[1]:02d}-{tup[2]:02d} {tup[3]:02d}:{tup[4]:02d}:{tup[5]:02d}'
+        except Exception:
+            return str(val)
+    if ctype == xlrd.XL_CELL_BOOLEAN:
+        return 'TRUE' if val else 'FALSE'
+    if ctype == xlrd.XL_CELL_NUMBER:
+        return str(int(val)) if float(val).is_integer() else str(val)
+    return str(val).replace('\x00', '').strip()
+
+
+def xls(path: Path, warnings: list[str]):
+    try:
+        import xlrd
+    except ImportError:
+        raise AtlasError('Estrattore XLS assente. Installare: python -m pip install "xlrd==2.0.1"')
+    book = xlrd.open_workbook(str(path), on_demand=True)
+    try:
+        warnings.append('XLS: celle estratte tramite xlrd; formule non ricalcolate, formattazione e immagini escluse.')
+        for sname in book.sheet_names():
+            sheet = book.sheet_by_name(sname)
+            yield Piece(f'# {sname}\n', 1, sname, 'foglio', f'foglio {sname}')
+            band = None
+            header = None
+            for ridx in range(sheet.nrows):
+                cells = []
+                for cidx in range(sheet.ncols):
+                    txt = _xls_cell_str(sheet.cell(ridx, cidx), book.datemode)
+                    if txt:
+                        cells.append(txt)
+                if not cells:
+                    continue
+                row_number = ridx + 1
+                line_text = ' | '.join(cells)
+                if header is None:
+                    header = (row_number, line_text)
+                current_band = (row_number - 1) // 100
+                if current_band != band:
+                    band = current_band
+                    title = f'Righe {band * 100 + 1}–{(band + 1) * 100}'
+                    location = f'foglio {sname}; {title}'
+                    if header[0] < band * 100 + 1:
+                        first = header[1] if len(header[1]) <= 300 else header[1][:299] + '…'
+                        location += f'; prima riga non vuota del foglio (riga {header[0]}, possibile intestazione, non verificata): {first}'
+                    yield Piece('## ' + title + '\n', 2, title, 'intervallo di righe', location)
+                yield Piece(line_text + '\n', location=f'foglio {sname}, riga {row_number}')
+            book.unload_sheet(sname)
+    finally:
+        book.release_resources()
+
+
 def extract(path: Path, warnings: list[str]):
     suffix = path.suffix.lower()
-    handlers = {'.docx': docx, '.pdf': pdf, '.pptx': pptx, '.xlsx': xlsx, '.odt': odf, '.ods': odf, '.odp': odf, '.epub': epub}
+    handlers = {
+        '.docx': docx, '.pdf': pdf, '.pptx': pptx, '.xlsx': xlsx, '.xls': xls,
+        '.odt': odf, '.ods': odf, '.odp': odf, '.epub': epub, '.rtf': rtf, '.eml': eml,
+    }
     if suffix in handlers:
         yield from handlers[suffix](path, warnings)
     elif suffix in {'.html', '.htm'}:

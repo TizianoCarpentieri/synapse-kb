@@ -16,6 +16,8 @@ classifiers = ["Development Status :: 3 - Alpha", "Programming Language :: Pytho
 
 [project.optional-dependencies]
 pdf = ["pypdf==6.21.1"]
+xls = ["xlrd==2.0.1"]
+all = ["pypdf==6.21.1", "xlrd==2.0.1"]
 
 [project.scripts]
 synapse-kb = "atlas_core.cli:main"

@@ -579,6 +579,154 @@ class Phase3EndToEndTests(unittest.TestCase):
         self.assertFalse(t['5_vocabulary_mismatch_honest_check']['synapse_zero_shot_before_bridge'])
         self.assertTrue(t['5_vocabulary_mismatch_honest_check']['synapse_after_confirmed_bridge'])
 
+    def test_rtf_eml_and_optional_xls_extractors(self):
+        ext_dir = self.root / 'extra_formats'
+        ext_dir.mkdir()
+
+        # 1. Pure-stdlib RTF with fonttbl, embedded pict (skipped), cp1252 hex accent, and Unicode Euro sign
+        (ext_dir / 'verbale.rtf').write_text(
+            r'{\rtf1\ansi\ansicpg1252\deff0'
+            r'{\fonttbl{\f0 Arial;}}'
+            r'{\colortbl;\red0\green0\blue0;}'
+            r'{\pict\pngblip 89504E470D0A1A0A DECAF00D}'
+            r'\pard Delibera condominiale: rimborso \u8364?120 entro 30 giorni per spese gi\'e0 pagate.\par'
+            r'Seconda riga del verbale.\par}',
+            encoding='latin-1',
+        )
+
+        # 2. Pure-stdlib EML multipart (plain text + Base64 attachment that must NOT pollute the index)
+        (ext_dir / 'ticket.eml').write_bytes(
+            (
+                'From: Alice <alice@example.org>\r\n'
+                'To: Support <support@example.org>\r\n'
+                'Date: Thu, 15 May 2025 10:00:00 +0200\r\n'
+                'Subject: Richiesta reso ordine 441\r\n'
+                'MIME-Version: 1.0\r\n'
+                'Content-Type: multipart/mixed; boundary="BND42"\r\n\r\n'
+                '--BND42\r\n'
+                'Content-Type: text/plain; charset="utf-8"\r\n\r\n'
+                'Buongiorno, chiedo il reso della caldaia non ancora installata.\r\n'
+                '--BND42\r\n'
+                'Content-Type: application/pdf; name="fattura_441.pdf"\r\n'
+                'Content-Disposition: attachment; filename="fattura_441.pdf"\r\n'
+                'Content-Transfer-Encoding: base64\r\n\r\n'
+                'WlE5OUJBU0U2NENBTkFSWUJMT0I=\r\n'
+                '--BND42--\r\n'
+            ).encode('utf-8')
+        )
+
+        # 3. HTML-only EML (cleaned via html_stream, script stripped)
+        (ext_dir / 'avviso.eml').write_bytes(
+            (
+                'From: Ops <ops@example.org>\r\n'
+                'Subject: Avviso chiusura estiva\r\n'
+                'MIME-Version: 1.0\r\n'
+                'Content-Type: text/html; charset="utf-8"\r\n\r\n'
+                '<html><body><script>var bad="SCRIPTCANARY";</script>'
+                '<h2>Chiusura agosto</h2><p>Magazzino chiuso dal 14 al 16 agosto.</p></body></html>\r\n'
+            ).encode('utf-8')
+        )
+
+        # 4. Legacy .xls placeholder without xlrd -> doctor --source detects it cleanly and index marks unavailable
+        (ext_dir / 'listino.xls').write_bytes(b'\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1dummy')
+        with mock.patch.dict('sys.modules', {'xlrd': None}):
+            doc = workspace.doctor(source=ext_dir)
+            self.assertEqual(doc['source_check']['xls_count'], 1)
+            self.assertTrue(doc['source_check']['xlrd_install_needed'])
+            self.assertIn('python -m pip install "xlrd==2.0.1"', doc['source_check']['install_commands'])
+            idx_ext = self.root / 'ext_idx'
+            build(ext_dir, output=idx_ext)
+
+        rep = view.report(idx_ext)
+        by_path = {s['path']: s for s in rep['fonti']}
+        self.assertEqual(by_path['verbale.rtf']['status'], 'ok')
+        self.assertEqual(by_path['ticket.eml']['status'], 'ok')
+        self.assertEqual(by_path['avviso.eml']['status'], 'ok')
+        self.assertEqual(by_path['listino.xls']['status'], 'non_estratto')
+        self.assertTrue(any('xlrd==2.0.1' in w for w in by_path['listino.xls']['warnings']))
+
+        # Verify RTF decoded accents + Euro and skipped image hex bytes
+        rtf_read = view.read(idx_ext, ['verbale.rtf'], as_json=True)[0]['testo']
+        self.assertIn('€120', rtf_read)
+        self.assertIn('già pagate', rtf_read)
+        self.assertNotIn('DECAF00D', rtf_read)
+        self.assertNotIn('Arial', rtf_read)
+
+        # Verify EML extracted headers + body + attachment name without raw Base64 blob
+        eml_read = view.read(idx_ext, ['ticket.eml'], as_json=True)[0]['testo']
+        self.assertIn('Richiesta reso ordine 441', eml_read)
+        self.assertIn('caldaia non ancora installata', eml_read)
+        self.assertIn('fattura_441.pdf', eml_read)
+        self.assertNotIn('WlE5OUJBU0U2NENBTkFSWUJMT0I', eml_read)
+
+        # Verify HTML-only EML stripped script tag
+        html_eml = view.read(idx_ext, ['avviso.eml'], as_json=True)[0]['testo']
+        self.assertIn('Magazzino chiuso dal 14 al 16 agosto', html_eml)
+        self.assertNotIn('SCRIPTCANARY', html_eml)
+
+        # 5. Legacy .xls with mocked xlrd: both small prose sheet and large 220-row streaming table!
+        class _FakeCell:
+            def __init__(self, ctype, value):
+                self.ctype, self.value = ctype, value
+
+        class _FakeSheet:
+            def __init__(self, rows):
+                self._rows = rows
+                self.nrows = len(rows)
+                self.ncols = max((len(r) for r in rows), default=0)
+            def cell(self, r, c):
+                return self._rows[r][c]
+
+        class _FakeBook:
+            datemode = 0
+            def __init__(self, sheets):
+                self._sheets = sheets
+            def sheet_names(self):
+                return list(self._sheets)
+            def sheet_by_name(self, name):
+                return self._sheets[name]
+            def unload_sheet(self, name):
+                pass
+            def release_resources(self):
+                pass
+
+        import types
+        fake_xlrd = types.SimpleNamespace(
+            __version__='2.0.1',
+            XL_CELL_EMPTY=0, XL_CELL_TEXT=1, XL_CELL_NUMBER=2, XL_CELL_DATE=3, XL_CELL_BOOLEAN=4, XL_CELL_BLANK=6,
+            xldate_as_tuple=lambda val, dm: (2025, 4, 15, 0, 0, 0),
+        )
+        small_rows = [
+            [_FakeCell(1, 'Codice'), _FakeCell(1, 'Data'), _FakeCell(1, 'Importo')],
+            [_FakeCell(1, 'ART-10'), _FakeCell(3, 45762.0), _FakeCell(2, 49.5)],
+        ]
+        big_rows = [[_FakeCell(1, 'sku'), _FakeCell(1, 'reparto'), _FakeCell(1, 'prezzo')]] + [
+            [_FakeCell(1, f'XLS{i:04d}'), _FakeCell(1, 'IDRAULICA' if i % 2 == 0 else 'EDILIZIA'), _FakeCell(2, float(10 + i))]
+            for i in range(1, 221)
+        ]
+        def _fake_open(p, on_demand=True):
+            if str(p).endswith('big.xls'):
+                return _FakeBook({'Catalogo': _FakeSheet(big_rows)})
+            return _FakeBook({'Note': _FakeSheet(small_rows)})
+        fake_xlrd.open_workbook = _fake_open
+
+        xls_dir = self.root / 'xls_only'
+        xls_dir.mkdir()
+        (xls_dir / 'small.xls').write_bytes(b'small-xls')
+        (xls_dir / 'big.xls').write_bytes(b'big-xls')
+        with mock.patch.dict('sys.modules', {'xlrd': fake_xlrd}):
+            idx_xls = self.root / 'xls_idx'
+            build(xls_dir, output=idx_xls)
+            rep_xls = {s['path']: s['status'] for s in view.report(idx_xls)['fonti']}
+            self.assertEqual(rep_xls['small.xls'], 'ok')
+            self.assertEqual(rep_xls['big.xls'], 'tabular')
+            small_txt = view.read(idx_xls, ['small.xls'], as_json=True)[0]['testo']
+            self.assertIn('2025-04-15', small_txt)
+            self.assertIn('ART-10', small_txt)
+            q_big = tables.query_table(idx_xls, 'big', where=['reparto=IDRAULICA'], limit=5)
+            self.assertEqual(q_big['returned'], 5)
+            self.assertTrue(all(r['reparto'] == 'IDRAULICA' for r in q_big['rows']))
+
 
 if __name__ == '__main__':
     unittest.main()

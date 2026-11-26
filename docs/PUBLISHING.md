@@ -1,72 +1,49 @@
-# Publication checklist and commands
+# Release checklist (v0.5.0)
 
 Target: https://github.com/TizianoCarpentieri/synapse-kb
 
-The prepared folder is local. No push, remote settings change, release or package
-publication is part of this preparation. GitHub credentials are not stored here.
+This checklist covers local verification, pushing to `origin`, verifying
+cross-platform CI, and publishing a GitHub release. No credentials are stored
+in this repository.
 
-## Review before the first commit
-
-- Confirm that MIT is the intended license and that the reusable code can be
-  released under it. Third-party license notices must remain intact.
-- Review README wording and the [limitations](LIMITATIONS.md). Suggested About:
-  **Local evidence engine for LLM agents: dependency graphs, streaming SQL over
-  1M+ row tables, zero-leak consultation roles, and human-approved offline
-  calibration — no vector DB required.**
-- Run the checks below and review all Git-visible files. Workspaces, indexes,
-  excerpts, local reports and generated artifacts are ignored.
-- Check the commit author. Use your own GitHub-verified or GitHub noreply email.
-  No model attribution, provider credits or co-author trailers are required.
+## 1. Pre-push verification
 
 ```sh
 python pack.py
 python -m unittest discover -v
 python scripts/evaluate_demo.py
+python scripts/benchmark_rag.py --markdown
 python scripts/audit_public.py
-git status --short
+python scripts/package_public.py
 git diff --check
-git config --local user.name "Tiziano Carpentieri"
-git config --local user.email "YOUR_VERIFIED_OR_NOREPLY_EMAIL"
-git add .
-git diff --cached --stat
-git diff --cached
-git commit -m "Initial Synapse KB alpha"
+git status --short
 ```
 
-The email is a placeholder: replace it before committing. If origin is already
-configured, do not add it again. Otherwise:
+Confirm:
+- `scripts/audit_public.py` reports `0` failures.
+- `workspaces/`, `local-only/`, `dist/`, `build/`, and generated indexes remain
+  untracked (`.gitignore`).
+- Commit author uses your GitHub-verified or GitHub noreply email.
 
-```sh
-git remote add origin https://github.com/TizianoCarpentieri/synapse-kb.git
-```
+## 2. Push and verify CI
 
-Immediately before pushing, inspect the current remote:
+Inspect remote state before pushing (never force-push):
 
 ```sh
 git ls-remote --symref origin HEAD
+git push origin main
 ```
 
-If commits appeared remotely, fetch and reconcile them first; do not force-push.
-For a still-empty remote:
+Wait for `.github/workflows/ci.yml` to pass across `ubuntu-latest`,
+`windows-latest`, and `macos-latest` on Python `3.11`, `3.12`, and `3.13`.
 
-```sh
-git push -u origin main
-```
+## 3. Publish GitHub release (`v0.5.0`)
 
-## After the first push
-
-Inspect GitHub Actions results for Windows, Linux and macOS. The workflow was
-prepared locally; remote execution cannot be claimed before a push. Configure
-repository description/topics, branch protection and a private security contact.
-Then create a deliberate `v0.1.0a1` prerelease, attaching `dist/atlas.pyz` and
-`dist/SHA256SUMS`. Review the exact artifacts before uploading.
-
-Do not upload `workspaces/`, `local-only/` or any generated graph from private
-documents. A public `.gitignore` does not remove secrets that were already committed.
-The local audit is a heuristic and cannot prove copyright ownership or absence
-of all sensitive information.
-
-PyPI publication is separate and not configured. The package/distribution name
-has not been reserved or checked for availability. GitHub cloning is the initial
-distribution path. Use [GitHub's Python CI guidance](https://docs.github.com/en/actions/tutorials/build-and-test-code/python)
-when maintaining the workflow.
+Once CI is green:
+- Tag and publish release `v0.5.0` from `CHANGELOG.md`.
+- Attach `dist/atlas.pyz`, `dist/synapse-kb-public-source.zip`, and
+  `dist/SHA256SUMS`.
+- Suggested repository About description:
+  **Local evidence engine for LLM agents: dependency graphs, streaming SQL over
+  1M+ row tables, zero-leak consultation roles, and human-approved offline
+  calibration — no vector DB required.**

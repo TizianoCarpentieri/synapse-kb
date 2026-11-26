@@ -56,6 +56,14 @@ in-process SDK and comparative benchmark:
     `"agent"`) on `guides/`, `roles/`, `RULES.md`, and confirmed bridges,
     bilingual CLI + MCP parity, and portable skill at
     `examples/skills/synapse-calibrate/SKILL.md`.
+- **Format coverage & pre-flight setup:**
+  - Pure-stdlib `.rtf` extractor (strips font/style/image groups, decodes
+    Windows-1252 hex and Unicode escapes) and `.eml` MIME email extractor
+    (extracts headers, plain/cleaned-HTML body, lists attachments by name
+    without indexing raw Base64 blobs).
+  - Optional legacy `.xls` support via `xlrd` (`pip install ".[xls]"`),
+    supporting both prose row blocks and `_atlas/tables.sqlite` streaming,
+    auto-detected alongside `.pdf` by `doctor --source PATH`.
 - **In-process Python SDK & reproducible RAG benchmark:**
   - `atlas_core/client.py` (`SynapseClient`) for low-latency custom agent and
     voice (`STT -> LLM -> TTS`) harnesses with immutable role binding and

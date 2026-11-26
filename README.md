@@ -8,8 +8,8 @@ folder of documents and multi-million-row CSV/XLSX tables into a verifiable,
 role-isolated knowledge base — without vector databases, cloud indexing, or
 chunk-blind hallucinations.
 
-**Version `0.5.0`** · Python 3.11+ stdlib + SQLite/FTS5 + optional `pypdf`. Zero
-mandatory ML dependencies, zero engine network calls, zero external CDNs.
+**Version `0.5.0`** · Python 3.11+ stdlib + SQLite/FTS5 + optional `pypdf` /
+`xlrd`. Zero mandatory ML dependencies, zero engine network calls, zero CDNs.
 
 [Italiano](README.it.md) · [Agent setup](docs/ONBOARDING.md) ·
 [Commands](docs/CLI.md) · [v0.5 Design](docs/DESIGN_V05.md) ·
@@ -55,8 +55,8 @@ Give this prompt to any agent that has terminal and file access:
 The agent handles everything one question at a time:
 1. Clones the tool and checks Python 3.11+ / SQLite FTS5 (`doctor`).
 2. Asks where your documents live, runs `doctor --source "FOLDER"`, and
-   **automatically checks if PDFs are present and installs `pypdf==6.21.1` only
-   when needed**.
+   **automatically checks if `.pdf` or legacy `.xls` files are present and
+   installs `pypdf==6.21.1` / `xlrd==2.0.1` only when needed**.
 3. Creates a **separate workspace** next to your folder without ever moving or
    editing your originals.
 4. Indexes prose + streams large CSV/TSV/XLSX files into `tables.sqlite`, flags

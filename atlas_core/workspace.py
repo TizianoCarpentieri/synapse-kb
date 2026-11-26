@@ -314,18 +314,29 @@ def setup_state(path):
              'Put documents in the source folder named in atlas.toml, then run: update.')
         if built and data['fonti']:
             pdf_missing = [s['path'] for s in data['fonti'] if s['status'] not in ACCOUNTED_STATES and s['path'].lower().endswith('.pdf')]
+            xls_missing = [s['path'] for s in data['fonti'] if s['status'] not in ACCOUNTED_STATES and s['path'].lower().endswith('.xls')]
             try:
                 import pypdf  # noqa: F401
                 has_pdf_lib = True
             except ImportError:
                 has_pdf_lib = False
+            try:
+                import xlrd  # noqa: F401
+                has_xls_lib = True
+            except ImportError:
+                has_xls_lib = False
+            install_pkgs = []
             if pdf_missing and not has_pdf_lib:
+                install_pkgs.append('"pypdf==6.21.1"')
+            if xls_missing and not has_xls_lib:
+                install_pkgs.append('"xlrd==2.0.1"')
+            if install_pkgs:
                 todo_extract = (
-                    f'{len(pdf_missing)} PDF file(s) could not be extracted because pypdf is not installed. '
-                    'Run: python -m pip install "pypdf==6.21.1", then run: update.'
+                    f'Optional extractor missing for {len(pdf_missing)} PDF and {len(xls_missing)} legacy XLS file(s). '
+                    f'Run: python -m pip install {" ".join(install_pkgs)}, then run: update.'
                 )
             else:
-                todo_extract = 'Tell the user which files were not read and why (status --json; PDF needs pypdf, scans need OCR).'
+                todo_extract = 'Tell the user which files were not read and why (status --json; PDF needs pypdf, XLS needs xlrd, scans need OCR).'
             step('extraction complete', not missing, f'{len(missing)} not extracted' + (': ' + ', '.join(missing[:5]) if missing else ''),
                  todo_extract)
         rules = (path / 'RULES.md').read_text(encoding='utf-8') if (path / 'RULES.md').is_file() else ''
@@ -352,17 +363,22 @@ def _scan_source_pdf_hint(source: Path) -> dict:
     src = Path(source).expanduser().resolve()
     if not src.is_dir():
         raise AtlasError('Source folder does not exist: ' + str(src))
-    pdfs = []
+    pdfs, xlss = [], []
     for current, dirs, names in os.walk(src, followlinks=False):
         dirs[:] = [d for d in dirs if d not in {'.git', '.venv', 'venv', 'node_modules', '__pycache__', '_atlas', '.atlas'}]
         for name in names:
-            if name.lower().endswith('.pdf'):
+            low = name.lower()
+            if low.endswith('.pdf') and len(pdfs) < 500:
                 pdfs.append((Path(current) / name).relative_to(src).as_posix())
-                if len(pdfs) >= 500:
-                    break
-        if len(pdfs) >= 500:
+            elif low.endswith('.xls') and len(xlss) < 500:
+                xlss.append((Path(current) / name).relative_to(src).as_posix())
+        if len(pdfs) >= 500 and len(xlss) >= 500:
             break
-    return {'source': str(src), 'pdf_count': len(pdfs), 'pdf_count_capped': len(pdfs) >= 500, 'sample_pdfs': pdfs[:10]}
+    return {
+        'source': str(src),
+        'pdf_count': len(pdfs), 'pdf_count_capped': len(pdfs) >= 500, 'sample_pdfs': pdfs[:10],
+        'xls_count': len(xlss), 'xls_count_capped': len(xlss) >= 500, 'sample_xls': xlss[:10],
+    }
 
 
 def doctor(workspace=None, source=None):
@@ -373,15 +389,27 @@ def doctor(workspace=None, source=None):
         pdf = pypdf.__version__
     except ImportError:
         pdf = None
+    try:
+        import xlrd
+        xls = getattr(xlrd, '__version__', 'installed')
+    except ImportError:
+        xls = None
     result = {'python': sys.version.split()[0], 'sqlite': sqlite3.sqlite_version,
-              'fts5': True, 'pypdf': pdf, 'engine_network_calls': 0,
-              'pdf_available': pdf is not None,
+              'fts5': True, 'pypdf': pdf, 'xlrd': xls, 'engine_network_calls': 0,
+              'pdf_available': pdf is not None, 'xls_available': xls is not None,
               'notice': 'The LLM host has its own data policy. This command does not test its privacy or AGENTS loading.'}
     if source is not None:
         scan = _scan_source_pdf_hint(source)
         scan['pypdf_install_needed'] = bool(scan['pdf_count'] > 0 and pdf is None)
+        scan['xlrd_install_needed'] = bool(scan['xls_count'] > 0 and xls is None)
+        cmds = []
         if scan['pypdf_install_needed']:
-            scan['install_command'] = 'python -m pip install "pypdf==6.21.1"'
+            cmds.append('python -m pip install "pypdf==6.21.1"')
+        if scan['xlrd_install_needed']:
+            cmds.append('python -m pip install "xlrd==2.0.1"')
+        if cmds:
+            scan['install_commands'] = cmds
+            scan['install_command'] = cmds[0]
         result['source_check'] = scan
     if workspace is not None:
         result['setup'] = setup_state(workspace)
