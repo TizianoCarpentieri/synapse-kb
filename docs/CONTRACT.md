@@ -68,6 +68,11 @@ passage) and `other_candidates`. `guidance` is `items` (scope, sha256, text,
 truncated) and `omitted`; search and explore carry the same block, read
 carries it per record with each guide given once.
 
+If the complete consultation exceeds its character budget, `partial` names
+the follow-up. A passage excerpt can start at a nonzero `offset` relative to
+the selected read window. Its absolute normalized byte range and
+`continua_offset` remain valid with the same `read_as` neighbour setting.
+
 `consult --json` also returns `overview`: `null`, or `hints` (each with
 `facet`, `key`, `value`, the counts, a `label` and the `command` that lists
 its rows), the `completeness` block and a `note`.
@@ -88,6 +93,12 @@ false when the text read back no longer matches the stored hash.
 `complete` and `statement`. `complete` is true only when every source in
 scope was read whole and none changed since. `statement` is the sentence to
 pass on with any count.
+
+The compact overview supplies `path_counts` for the coverage lists, plus
+`more_paths` when paths were omitted. `--full` requests every coverage path.
+The root map's `table_count` includes every visible table in scope, and
+`twin_count` every visible cross-format twin pair; the compact form lists up
+to six pairs in `cross_format_twins`, `--full` lists them all.
 
 For a lens, `overview LENS … --json` returns `lens`, `kind`, `subject`,
 `scope`, `lens_scope` (the lens `scope` and `exclude`), `method`,

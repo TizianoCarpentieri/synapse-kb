@@ -12,21 +12,29 @@ import hashlib
 import posixpath
 import unicodedata
 from urllib.parse import unquote
-from .common import STOP, GENERIC, clean
-from .index import connect, reference, meta, set_meta
+from .common import DOMAIN_GENERIC, STOP, GENERIC, clean, in_snapshot_folder
+from .index import connect, reference, meta, set_meta, snapshot_folders
 from .view import read_bytes, check_source
 from .memory import ensure_schema, sync_memory
 from .relations import CUES, MARKDOWN_LINK, REFERENCE_CUE, analyze, sentence_spans
 from .census import FRONT_MATTER_FILES, QUOTES, WIKILINK, Resolver
 from . import events
 
-DOMAIN_GENERIC = STOP | GENERIC | set("document documents file files section sections page pages example examples note notes testo documento documenti sezione capitolo pagina pagine righe esempio informazione informazioni generale procedura procedure prerequisite prerequisites exception exceptions condition conditions conditional rule rules workflow workflows standard scope general prerequisito prerequisiti eccezione eccezioni condizione condizioni vincolo vincoli regola regole ambito verso presso tramite entro oltre sopra sotto contro durante mediante circa fino dopo prima davanti dietro attorno intorno lungo secondo attraverso nonostante malgrado oppure ovvero quindi dunque inoltre invece tuttavia percio pertanto comunque cioe ossia".split())
 PATTERNS = [(kind, weight, pattern) for kind, _, weight, pattern in CUES]  # 0.1 name, kept for importers
 REFERENCE_SCORE = 60.0
+# Bumped when edge selection changes. 3: no lexical (heuristic) edge to or from a source in a
+# snapshot folder; their explicit links stay. Copies otherwise fill every related-evidence slot.
+GRAPH_POLICY_VERSION = '3'
 # A link listed in front matter says "related"; one written in a sentence says why.
 FRONT_MATTER_SCORE = 30.0
 VOLATILE_PATH_RE = re.compile(r'(?:volatile|updates?|appunt|aggiornament|avvis)', re.I)
 VOLATILE_SENT_RE = re.compile(r'^\s*(?:note|warning|attention|update|nota bene|attenzione|avviso|aggiornamento)\b', re.I)
+
+
+def graph_policy(db):
+    """What the stored graph was built under: rebuild when the code policy or the snapshot folders change."""
+    return GRAPH_POLICY_VERSION + ':' + json.dumps(list(snapshot_folders(db)))
+
 
 def norm_text(text: str) -> str:
     return ''.join(c for c in unicodedata.normalize('NFKD', text.casefold())
@@ -215,6 +223,8 @@ def build_dependencies(index_dir: Path, max_out_per_node: int = 5) -> dict:
         db.execute('DELETE FROM dependencies')
         checked = set()
         sources = {s['id']: dict(s) for s in db.execute('SELECT * FROM sources ORDER BY id')}
+        folders = snapshot_folders(db)
+        snapshots = {sid for sid, src in sources.items() if in_snapshot_folder(src['path'], folders)}
         rows = db.execute("SELECT * FROM nodes WHERE kind='passage' ORDER BY sid, start").fetchall()
         passages = []
         for r in rows:
@@ -258,6 +268,7 @@ def build_dependencies(index_dir: Path, max_out_per_node: int = 5) -> dict:
         if not n_passages:
             sync_memory(db, index_dir)
             set_meta(db, 'graph_edition', meta(db, 'edition'))
+            set_meta(db, 'graph_policy_version', graph_policy(db))
             events.append(db, 'graph_built', {'edition': meta(db, 'edition'), 'edges': 0})
             db.commit()
             return {'passages': 0, 'edges': 0}
@@ -318,6 +329,8 @@ def build_dependencies(index_dir: Path, max_out_per_node: int = 5) -> dict:
 
                 for src_idx, shared in src_matches.items():
                     src = passages[src_idx]
+                    if src['sid'] in snapshots or dst['sid'] in snapshots:
+                        continue
                     # Evita passaggi adiacenti nella stessa sezione dello stesso file (già coperti da --vicini 1)
                     if src['sid'] == dst['sid'] and abs(src['id'] - dst['id']) <= 2:
                         continue
@@ -397,6 +410,7 @@ def build_dependencies(index_dir: Path, max_out_per_node: int = 5) -> dict:
         )
         sync_memory(db, index_dir)
         set_meta(db, 'graph_edition', meta(db, 'edition'))
+        set_meta(db, 'graph_policy_version', graph_policy(db))
         events.append(db, 'graph_built', {'edition': meta(db, 'edition'), 'edges': len(inserted)})
         db.commit()
 

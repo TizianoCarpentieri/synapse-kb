@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -201,6 +202,50 @@ class RelationTests(Workspace):
 
     def test_generic_or_same_section_title_is_not_resolved(self):
         self.assertFalse([e for e in self.edges() if e['origin'] == 'reference' and e['anchor'] == 'overview'])
+
+    def test_snapshot_copies_keep_explicit_links_but_no_lexical_edges(self):
+        put(self.source / 'Backup/old.md', '# Archived rule\nSee [the current rule](../manuals/vega.md).\n')
+        put(self.source / 'History/save.md', '# Vega return window exception\n'
+            'Except for sealed units, the Vega return window requires inspection.\n')
+        update(self.source, self.index)
+        edges = self.edges()
+        self.assertTrue(any(e['src_path'] == 'Backup/old.md' and e['dst_path'] == 'manuals/vega.md'
+                            and e['origin'] == 'reference' for e in edges))
+
+        def archived(path):
+            return path.startswith(('Backup/', 'History/'))
+        self.assertFalse([e for e in edges if e['origin'] == 'heuristic' and (archived(e['src_path']) or archived(e['dst_path']))])
+        # The live rule's related evidence is not crowded out by copies (live <-> snapshot edges are gone too).
+        rule = self.ref('manuals/vega.md', 'Vega return window')
+        items = memory.related(self.index, [rule], limit=100)['items']
+        self.assertFalse([it for it in items if it['origin'] == 'heuristic' and archived(it['path'])])
+        # A copy is still found by search and read directly.
+        hits = find(self.index, 'sealed units inspection', as_json=True)['risultati']
+        self.assertIn('History/save.md', [h['fonte'] for h in hits])
+
+    def test_snapshot_folders_follow_the_workspace_setting(self):
+        notice = ('# Notices\n\n## Engraved items\n\nNotwithstanding the Vega return window, engraved items cannot be '
+                  'returned after seven days and sealed units require inspection at the service desk.\n')
+        for folder in ('Backup', 'History'):
+            put(self.source / f'{folder}/notice.md', notice)
+
+        def lexical(paths):
+            return [e for e in self.edges() if e['origin'] == 'heuristic' and paths & {e['src_path'], e['dst_path']}]
+
+        copies = {'Backup/notice.md', 'History/notice.md'}
+        update(self.source, self.index)
+        self.assertFalse(lexical(copies))
+        # A legitimate "History" folder: the owner turns the list off and the graph is rebuilt.
+        rebuilt = update(self.source, self.index, snapshot_folders=[])
+        self.assertNotIn('skipped', rebuilt['dependencies'])
+        self.assertTrue(any({e['src_path'], e['dst_path']} == copies for e in lexical(copies)))
+        self.assertTrue(any(not copies >= {e['src_path'], e['dst_path']} for e in lexical(copies)))  # live <-> copy
+        self.assertTrue(update(self.source, self.index, snapshot_folders=[])['dependencies'].get('skipped'))
+        update(self.source, self.index, snapshot_folders=['BACKUP', 'history'])
+        self.assertFalse(lexical(copies))
+        for wrong in (['Backup/*'], 'backup', [''], [3]):
+            with self.assertRaises(AtlasError):
+                update(self.source, self.index, snapshot_folders=wrong)
 
     def test_evidence_span_and_hash_match_the_indexed_text(self):
         edges = self.edges()
@@ -569,6 +614,38 @@ class VisualTests(Workspace):
         export_graph(self.index)
         self.assertEqual(self.files(), sorted(set(self.files())))
 
+    def test_a_failing_optional_vault_export_does_not_fail_update(self):
+        from atlas_core import visuals
+        put(self.source / 'wiki/extra.md', '# Extra rule\n\nA newly added synthetic rule.\n')
+        too_long = OSError(206, 'The filename or extension is too long')
+        with unittest.mock.patch.object(visuals, 'export_vault', side_effect=too_long):
+            result = update(self.source, self.index)
+        self.assertIsNone(result['visuals']['obsidian'])
+        self.assertIn('too long', result['visuals']['obsidian_error'])
+        self.assertGreaterEqual(result['visuals']['macro_edges_total'], result['visuals']['macro_edges_shown'])
+        self.assertIn('wiki/extra.md', (self.index / 'visuals/graph.json').read_text(encoding='utf-8'))
+        with connect(self.index) as db:
+            self.assertTrue(db.execute("SELECT 1 FROM sources WHERE path='wiki/extra.md'").fetchone())
+
+    def test_long_vault_paths_have_stable_resolving_links(self):
+        from atlas_core.visuals import export_vault
+        payload = json.loads((self.index / 'visuals/graph.json').read_text(encoding='utf-8'))
+        nodes = [n for n in payload['macro']['nodes'] if n['type'] == 'document']
+        for node in nodes:
+            node['path'] = ('long-folder-' * 5 + '/') * 4 + 'book.txt'
+        export_vault(self.vault(), payload)
+        generated = json.loads((self.vault() / '.generated.json').read_text(encoding='utf-8'))
+        self.assertEqual(len(generated), len(set(generated)))
+        for name in generated:
+            note = self.vault() / name
+            self.assertTrue(note.is_file())
+            self.assertLess(len(str(note).encode('utf-16-le')) // 2, 248)
+        start = (self.vault() / '00_INDEX.md').read_text(encoding='utf-8')
+        for node in nodes:
+            self.assertTrue(any('[[' + name[:-3] + '|' + node['label'] + ']]' in start for name in generated))
+        export_vault(self.vault(), payload)
+        self.assertEqual(generated, json.loads((self.vault() / '.generated.json').read_text(encoding='utf-8')))
+
     def test_graph_snapshot_has_folder_and_document_hubs(self):
         data = json.loads((self.index / 'visuals/graph.json').read_text(encoding='utf-8'))
         for level in ('macro', 'micro'):
@@ -684,8 +761,89 @@ class GuidedConsultTests(unittest.TestCase):
         self.assertEqual(wide['passages'][0]['read_as'], 'passage with neighbours')
         self.assertIn('ZEFIRO-77', wide['passages'][0]['testo'])
         self.assertIn('ZEFIRO-77', data['passages'][0]['testo'])
+        self.assertLessEqual(len(json.dumps(data, indent=2, ensure_ascii=False)), 2000)
+        # The excerpt is checkable by equality in the same window consult read (same neighbour setting).
+        excerpt = data['passages'][0]
+        neighbours = 1 if excerpt['read_as'] == 'passage with neighbours' else 0
+        window = read(self.index, [excerpt['ref']], 100000, neighbors=neighbours, as_json=True)[0]
+        start = excerpt['inizio_byte'] - window['inizio_byte']
+        end = excerpt['fine_byte'] - window['inizio_byte']
+        self.assertGreater(start, 0)
+        self.assertEqual(start, excerpt['offset'])
+        self.assertEqual(window['testo'].encode()[start:end].decode(), excerpt['testo'])
+        again = read(self.index, [excerpt['ref']], 100000, offset=excerpt['offset'], neighbors=neighbours, as_json=True)[0]
+        self.assertEqual(again['inizio_byte'], excerpt['inizio_byte'])
+        self.assertTrue(again['testo'].startswith(excerpt['testo']))
+        if excerpt['continua_offset'] is not None:
+            rest = read(self.index, [excerpt['ref']], 100000, offset=excerpt['continua_offset'],
+                        neighbors=neighbours, as_json=True)[0]
+            self.assertEqual(rest['inizio_byte'], excerpt['fine_byte'])
         scoped = consult(self.index, 'recesso', scope='Fisso', as_json=True)
         self.assertEqual({p['fonte'] for p in scoped['passages']}, {'Fisso/recesso.md'})
+        # The text form states the cursor with the neighbour flag of the window it was cut from.
+        # Passage selection does not depend on guidance, so the window is the one read above.
+        self.guide('root', 'Verifica prima la zona di utilizzo. ' * 10)
+        text = consult(self.index, 'ZEFIRO-77', budget=2000)
+        self.assertLessEqual(len(text), 2000)
+        self.assertIn('Verifica prima la zona', text)
+        cursor = re.search(r'Excerpt starts at byte offset (\d+)\. Read (\S+) --offset 0( --neighbors 1)? for the beginning\.', text)
+        self.assertIsNotNone(cursor, text)
+        self.assertEqual(cursor.group(2), excerpt['ref'])
+        self.assertEqual(bool(cursor.group(3)), bool(neighbours))
+        again = read(self.index, [cursor.group(2)], 100000, offset=int(cursor.group(1)), neighbors=neighbours, as_json=True)[0]
+        self.assertIn(again['testo'][:120], text)
+        self.assertIn('ZEFIRO-77', text)
+
+    def test_consult_reads_each_target_once_and_fits_long_guidance(self):
+        from atlas_core import consult
+        with unittest.mock.patch.object(consult, 'read', wraps=read) as reader:
+            text = consult.consult(self.index, 'recesso linea mobile', budget=2400)
+        targets = [call.args[1][0] for call in reader.call_args_list]
+        self.assertTrue(targets)
+        self.assertEqual(len(targets), len(set(targets)))
+        self.assertLessEqual(len(text), 2400)
+        self.guide('root', 'Check the applicable policy. ' * 170)
+        data = consult.consult(self.index, 'recesso linea mobile', budget=2000, as_json=True)
+        self.assertLessEqual(len(json.dumps(data, ensure_ascii=False, indent=2)), 2000)
+        self.assertIn('guide', data['partial'])
+
+    def test_agents_md_is_source_data_only_on_opt_in(self):
+        for filename in ['AGENTS.md', 'Mobile/AGENTS.md']:
+            put(self.source / filename, '# Local project notes\nA synthetic index fixture.')
+        config = self.work / 'atlas.toml'
+        for enabled in (False, True, False):
+            config.write_text(config.read_text(encoding='utf-8').split('include_agents_md')[0]
+                              + f'include_agents_md = {str(enabled).lower()}\n', encoding='utf-8')
+            result = self.cli('update', '--quiet')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with connect(self.index) as db:
+                count = db.execute("SELECT count(*) FROM sources WHERE path LIKE '%AGENTS.md'").fetchone()[0]
+            self.assertEqual(count, 2 if enabled else 0)
+
+    def test_folder_pages_expose_real_direct_children_under_grouping(self):
+        from atlas_core.client import SynapseClient
+        for n in range(17):
+            put(self.source / f'Mobile/branch-{n}/manual.md', '# Manual\nExample.')
+        update(self.source, self.index)
+        kb = SynapseClient(self.work)
+        entries, offset = [], 0
+        while offset is not None:
+            page = kb.call_tool('explore', {'reference': 'Mobile', 'offset': offset, 'max_chars': 1600})
+            entries.extend(page['voci'])
+            offset = page['continua_offset']
+        expected = {'Mobile/Business', 'Mobile/recesso.md'} | {f'Mobile/branch-{n}' for n in range(17)}
+        self.assertEqual({e['path'] for e in entries}, expected)
+        self.assertEqual(len(entries), len(expected))
+        self.assertTrue(all(e['kind'] != 'group' for e in entries))
+        # A JSON entry carries every node field: its default page is larger than a text page.
+        default = kb.call_tool('explore', {'reference': 'Mobile'})
+        small = kb.call_tool('explore', {'reference': 'Mobile', 'max_chars': 1600})
+        self.assertEqual(default['budget_caratteri'], 6000)
+        self.assertGreater(len(default['voci']), len(small['voci']))
+        self.assertEqual(json.loads(self.cli('explore', 'Mobile', '--json').stdout)['budget_caratteri'], 6000)
+        text = self.cli('explore', 'Mobile').stdout  # text lines are short: one default page holds them all
+        self.assertEqual(sum(line.startswith('- Mobile/') for line in text.splitlines()), len(expected))
+        self.assertNotIn('Vista parziale', text)
 
     def test_read_section_and_absolute_paths_of_original_files(self):
         hit = find(self.index, 'ZEFIRO-77', as_json=True)['risultati'][0]['ref']
@@ -733,6 +891,8 @@ class GuidedConsultTests(unittest.TestCase):
         self.guide('root', 'Stabilisci prima: fisso o mobile?')
         server = Server(self.index, self.work, stdin=io.BytesIO(), stdout=io.BytesIO())
         self.assertEqual(TOOLS[0]['name'], 'consult')
+        (self.work / 'RULES.md').write_text('Use the configured citation style.', encoding='utf-8')
+        self.assertIn('Use the configured citation style.', server.call('initialize', {})['instructions'])
         self.assertIn('fisso o mobile?', server.call('initialize', {})['instructions'])
         result = server.tool('consult', {'query': 'recesso linea fissa'})
         self.assertFalse(result['isError'])

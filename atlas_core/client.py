@@ -46,10 +46,7 @@ class SynapseClient:
 
     def system_guidance(self) -> str:
         """Return root + role guidance text suitable for a harness system prompt."""
-        found = guides.show(self.index, 'root', role=self.role)['items']
-        if not found:
-            return ''
-        return '\n\n'.join(f'[{g["scope"]}]\n{g["text"]}' for g in found)
+        return guides.system_guidance(self.index, self.role)
 
     def _log(self, **kwargs):
         try:
@@ -115,12 +112,21 @@ class SynapseClient:
         return view.read(self.index, locs, max_chars, offset, verify, False, neighbors, section, role=self.role)
 
     def overview(self, *args, scope: str = 'root', limit: int = 50, offset: int = 0,
-                 max_chars: int = 6000, as_json: bool = True, **kwargs):
+                 max_chars: int = 6000, as_json: bool = True, full: bool = False, **kwargs):
         scope_loc = view.localize(self.index, [scope])[0]
+        for key in ('to', 'source'):  # absolute paths of original files, as the CLI accepts them
+            if kwargs.get(key):
+                kwargs[key] = view.localize(self.index, [kwargs[key]])[0]
         if not args:
-            return overview.summary(self.index, scope_loc, max_chars, as_json, role=self.role)
-        data = overview.inventory(self.index, *args, scope=scope_loc, limit=limit, offset=offset, role=self.role, **kwargs)
+            return overview.summary(self.index, scope_loc, max_chars, as_json, role=self.role, full=full)
+        data = overview.inventory(self.index, *args, scope=scope_loc, limit=limit, offset=offset, role=self.role, full=full, **kwargs)
         return data if as_json else overview.render(data, max_chars)
+
+    def explore(self, reference: str = 'root', *, offset: int = 0, max_chars: int | None = None) -> dict:
+        selector = view.localize(self.index, [reference])[0]
+        data = view.explore(self.index, selector, max_chars, offset, as_json=True, role=self.role)
+        path = guides.scope_of(self.index, selector, role=self.role)
+        return data | {'guidance': guides.chain(self.index, [path], role=self.role)}
 
     def table_list(self) -> dict:
         return tables.list_tables(self.index, allowed_paths=self.role)
@@ -182,7 +188,7 @@ class SynapseClient:
     def tools_schema(self) -> list[dict]:
         """Return allowed tool definitions (compatible with MCP and LLM function-calling)."""
         supported = {
-            'consult', 'search', 'read', 'overview', 'guide',
+            'consult', 'search', 'read', 'overview', 'guide', 'explore',
             'table_list', 'table_schema', 'table_query', 'table_count',
             'status', 'flag_for_review',
         }
@@ -215,6 +221,9 @@ class SynapseClient:
                 args['query'], scope=args.get('scope', 'root'),
                 limit=args.get('limit', 6), max_chars=args.get('max_chars'),
             )
+        if name == 'explore':
+            return self.explore(args.get('reference', 'root'), offset=args.get('offset', 0),
+                                max_chars=args.get('max_chars'))
         if name == 'read':
             return {'records': self.read(
                 args['references'], section=bool(args.get('section', False)),
@@ -226,7 +235,10 @@ class SynapseClient:
             return self.overview(
                 *parts, scope=args.get('scope', 'root'),
                 limit=args.get('limit', 50), offset=args.get('offset', 0),
-                max_chars=args.get('max_chars', 6000),
+                max_chars=args.get('max_chars', 6000), full=args.get('full', False),
+                orphans=args.get('orphans', False), broken=args.get('broken', False),
+                metadata=args.get('metadata', False), every=args.get('all', False),
+                to=args.get('to'), source=args.get('from'), by=args.get('by'), timeline=args.get('timeline', False),
             )
         if name == 'guide':
             return guides.show(self.index, args.get('scope', 'root'), role=self.role)

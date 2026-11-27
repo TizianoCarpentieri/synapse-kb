@@ -5,7 +5,9 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone
 import hashlib
 from importlib.resources import files
+from itertools import count
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 
@@ -713,7 +715,17 @@ def export_graph(index: Path, role=None, output_dir: Path | None = None):
     compact = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
     safe_json = compact.replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
     (out / 'graph.html').write_text(template.replace('/*__ATLAS_DATA__*/', safe_json), encoding='utf-8')
-    result = export_vault(out / 'obsidian', payload)
+    try:
+        result = export_vault(out / 'obsidian', payload)
+    except (OSError, ValueError) as exc:
+        # The Obsidian vault is an optional view: the index, graph.json and graph.html are already
+        # written, so a file-system limit here must not fail update. The reason is reported instead.
+        result = {'html': str(out / 'graph.html'), 'obsidian': None,
+                  'obsidian_error': f'{type(exc).__name__}: {clean(str(exc), 300)}',
+                  'macro_edges_shown': sum(e['kind'] != 'struttura' for e in payload['macro']['edges']),
+                  'macro_edges_total': payload['macro']['total_edges'],
+                  'micro_edges_shown': sum(e['kind'] != 'struttura' for e in payload['micro']['edges']),
+                  'micro_edges_total': payload['micro']['total_edges']}
     if role is not None:
         result['role'] = role.name
     if output_dir is not None:
@@ -727,7 +739,10 @@ PALETTE = ['#60a5fa', '#fbbf24', '#f472b6', '#34d399', '#c084fc', '#fb923c', '#2
 def _file_name(text, limit=80):
     """A name Obsidian and Windows both accept; the readable title stays recognisable."""
     text = re.sub(r'[\\/:*?"<>|#^\[\]\x00-\x1f]+', ' ', text)
-    return re.sub(r'\s+', ' ', text).strip(' .')[:limit].strip(' .') or 'untitled'
+    name = re.sub(r'\s+', ' ', text).strip(' .')[:limit].strip(' .') or 'untitled'
+    if re.fullmatch(r'(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?', name, re.I):
+        name = '_' + name
+    return name
 
 
 def _tag(parts):
@@ -737,13 +752,35 @@ def _tag(parts):
 
 def export_vault(vault, payload):
     """Obsidian vault mirroring the source folders, plus tabular schema notes when tables exist."""
+    display_vault = vault
+    absolute = str(vault.resolve())
+    if os.name == 'nt' and len(absolute.encode('utf-16-le')) // 2 > 220 and not absolute.startswith('\\\\?\\'):
+        # Even the fixed manifest/settings names may exceed MAX_PATH under a deep workspace.
+        vault = Path('\\\\?\\UNC\\' + absolute[2:] if absolute.startswith('\\\\') else '\\\\?\\' + absolute)
     vault.mkdir(exist_ok=True)
     manifest = vault / '.generated.json'
     previous = set(json.loads(manifest.read_text(encoding='utf-8'))) if manifest.exists() else set()
     data = payload['macro']
     nodes = [n for n in data['nodes'] if n['type'] != 'folder']
     relations = [e for e in data['edges'] if e['kind'] != 'struttura']
-    names, taken = {}, set()
+    names, taken = {}, {'00_index'}
+    root = vault.resolve()
+
+    def reserve(relative, identity):
+        # Windows counts UTF-16 code units in the complete path, including the vault.
+        # Assign the final name before generating links, and protect existing user notes.
+        key = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
+        base = relative
+        for attempt in count():
+            suffix = '' if attempt == 0 else f' {key}' + (f'-{attempt}' if attempt > 1 else '')
+            candidate = base + suffix
+            if len(str(root / (candidate + '.md')).encode('utf-16-le')) // 2 >= 248:
+                candidate = key + (f'-{attempt}' if attempt else '')
+            if candidate.casefold() not in taken and (
+                    candidate + '.md' in previous or not (vault / (candidate + '.md')).exists()):
+                taken.add(candidate.casefold())
+                return candidate
+
     for node in nodes:
         source = PurePosixPath(node['path'])
         folder = [_file_name(part) for part in source.parent.parts]
@@ -755,10 +792,7 @@ def export_vault(vault, payload):
             title = node['label'] if node['label'] != node['path'] else 'text'
             name = _file_name(f'{source.stem} — {title}')
         relative = '/'.join(folder + [name])
-        if relative.casefold() in taken or ((vault / (relative + '.md')).exists() and relative + '.md' not in previous):
-            relative += ' ' + node['id'][-6:]
-        taken.add(relative.casefold())
-        names[node['id']] = relative
+        names[node['id']] = reserve(relative, node['id'])
     link = lambda ident: f"[[{names[ident]}|{by_id[ident]['label']}]]"
     by_id = {n['id']: n for n in nodes}
     outgoing, incoming, children, parent = defaultdict(list), defaultdict(list), defaultdict(list), {}
@@ -798,10 +832,7 @@ def export_vault(vault, payload):
     if table_items:
         for t in table_items:
             rel = 'Tables/' + _file_name(t['name'])
-            if rel.casefold() in taken or ((vault / (rel + '.md')).exists() and rel + '.md' not in previous):
-                rel += ' table'
-            taken.add(rel.casefold())
-            table_note_paths[t['name']] = rel
+            table_note_paths[t['name']] = reserve(rel, 'table:' + t['name'])
         for t in table_items:
             rel = table_note_paths[t['name']]
             t_joins = [j for j in table_joins if j['left_table'] == t['name'] or j['right_table'] == t['name']]
@@ -868,7 +899,7 @@ def export_vault(vault, payload):
                   for i, folder in enumerate(color_folders)]
         settings.write_text(json.dumps({'colorGroups': groups, 'showTags': False}, indent=2), encoding='utf-8')
     manifest.write_text(json.dumps(generated), encoding='utf-8')
-    return {'html': str(vault.parent / 'graph.html'), 'obsidian': str(vault),
+    return {'html': str(display_vault.parent / 'graph.html'), 'obsidian': str(display_vault),
             'macro_edges_shown': len(relations), 'macro_edges_total': payload['macro']['total_edges'],
             'micro_edges_shown': sum(e['kind'] != 'struttura' for e in payload['micro']['edges']),
             'micro_edges_total': payload['micro']['total_edges']}

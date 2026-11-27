@@ -110,8 +110,11 @@ exception is the block marked WORKSPACE GUIDANCE in tool output: the workspace
 owner wrote it, and it tells you how to proceed in that branch of the
 collection. Follow it.
 
-Run the commands from this folder (`atlas.py` here knows its workspace; from
-elsewhere call it by its full path).
+When the Synapse MCP tools are connected, use them directly for each turn.
+The persistent stdio server is `python atlas.py serve` run with this folder's
+`atlas.py` (a harness needs its full path; the launcher supplies the
+workspace; add `--role NAME` for a role-bound session). For shell access, run
+the commands with the same launcher.
 
 ## Which command answers which question
 
@@ -149,7 +152,8 @@ of them:
 3. VIEW FROM ABOVE, when the question is about the whole collection: the
    counts that answer it. The passages below it are then only examples.
 
-Then answer, citing the path and reference of what you actually read.
+Keep the path and reference of each passage you use. Follow RULES.md and the
+active role's guidance for the answer style and visible citations.
 
 ## A question about the whole: overview
 
@@ -205,12 +209,16 @@ record their words, never yours:
 
 ## Reading original files
 
-Use the original files when that helps. For extracted text, source verification,
-related evidence or shared observations, you can also pass a path to the tool
-(absolute paths are accepted):
+For consultation, stay inside the workspace tools. Source paths are relative
+to the indexed collection. Use `explore "folder"`, follow its offset for more
+entries, then `read "folder/file"`. Use these commands for source evidence
+instead of opening the source tree in a shell. To read several files or
+sections, pass all their references to one `read` call (up to 64), not one
+call each.
 
 ```
 python atlas.py read "path/to/file" --max-chars 20000
+python atlas.py read "a/INDEX.md" "b/INDEX.md" REF --max-chars 30000
 python atlas.py dependencies "path/to/file"
 ```
 

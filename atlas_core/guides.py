@@ -129,6 +129,18 @@ def show(index, scope='root', role=None):
     return chain(index, [normalize(scope)], budget=10 ** 9, role=role)
 
 
+def system_guidance(index, role=None):
+    blocks = []
+    base = folder(index)
+    if role is None and base is not None:
+        rules = safe_child(base.parent, 'RULES.md')
+        if rules.is_file():
+            blocks.append('WORKSPACE RULES\n' + rules.read_text(encoding='utf-8-sig').strip())
+    for item in show(index, 'root', role=role)['items']:
+        blocks.append(f"WORKSPACE GUIDANCE ({item['scope']})\n{item['text']}")
+    return '\n\n'.join(blocks)
+
+
 def listing(index, role=None):
     base = folder(index)
     if base is None or not base.is_dir():

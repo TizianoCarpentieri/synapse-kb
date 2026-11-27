@@ -9,7 +9,7 @@ import sqlite3
 import sys
 import time
 
-from .common import ACCOUNTED_STATES, AtlasError, DEFAULT_PROFILE, PROFILES, VERSION
+from .common import ACCOUNTED_STATES, AtlasError, DEFAULT_PROFILE, PROFILES, SNAPSHOT_FOLDERS, VERSION
 from .workspace import doctor, init_workspace, load_workspace, operation_lock, write_launcher
 
 _NOTE_KINDS = ('correzione_agente', 'eccezione_deroga', 'prerequisito_vincolo',
@@ -65,7 +65,7 @@ def parser():
             c.add_argument('--max-mib', type=int, default=2048)
             c.add_argument('--quiet', action='store_true')
         elif name in ('esplora', 'cerca', 'leggi', 'consulta'):
-            c.add_argument('--max-chars', type=int, default={'leggi': 12000, 'consulta': 9000, 'cerca': None}.get(name, 1600))
+            c.add_argument('--max-chars', type=int, default={'leggi': 12000, 'consulta': 9000}.get(name))
             c.add_argument('--no-graph', action='store_true', help='Disable related evidence for controlled A/B tests.')
             c.add_argument('--no-guide', action='store_true', help='Omit the workspace guidance for this branch.')
             c.add_argument('--related-limit', type=int, default=8 if name == 'consulta' else 6)
@@ -136,6 +136,7 @@ def parser():
             c.add_argument('--limit', type=int, default=50)
             c.add_argument('--offset', type=int, default=0)
             c.add_argument('--max-chars', type=int, default=6000)
+            c.add_argument('--completo', '--full', action='store_true', help='Include full coverage path lists and expanded summary previews.')
             c.add_argument('--orfani', '--orphans', action='store_true', help='links: documents no other document links to.')
             c.add_argument('--rotti', '--broken', action='store_true', help='links: links that name no file, or more than one.')
             c.add_argument('--verso', '--to', metavar='PATH', help='links: who links to this document.')
@@ -262,16 +263,25 @@ def parser():
     return p
 
 
-def update(source, index, profile=DEFAULT_PROFILE, **kwargs):
-    from .graph import build_dependencies
+def update(source, index, profile=DEFAULT_PROFILE, snapshot_folders=None, **kwargs):
+    from .common import json_text, snapshot_names
+    from .graph import build_dependencies, graph_policy
     from .index import build, connect, meta, set_meta
     from . import bridges, memory, readings
     from .visuals import export_graph
+    folders = snapshot_names(snapshot_folders) if snapshot_folders is not None else None
     result = build(source, output=index, profile=profile, **kwargs)
+    if folders is not None:
+        with connect(index, write=True) as db:
+            if meta(db, 'snapshot_folders') != json_text(list(folders)):
+                db.execute('BEGIN IMMEDIATE')
+                set_meta(db, 'snapshot_folders', json_text(list(folders)))
+                db.commit()
     skip_graph = False
     if not result.get('prose_changed', True) and not kwargs.get('force'):
         with connect(index, write=True) as db:
-            if memory.exists(db) and meta(db, 'graph_edition') is not None:
+            if (memory.exists(db) and meta(db, 'graph_edition') is not None
+                    and meta(db, 'graph_policy_version') == graph_policy(db)):
                 db.execute('BEGIN IMMEDIATE')
                 memory.sync_memory(db, index)
                 set_meta(db, 'graph_edition', meta(db, 'edition'))
@@ -315,7 +325,9 @@ def run(args):
             with operation_lock(work / '_atlas'):
                 result['build'] = update(source, work / '_atlas', config['profile'], excludes=config['excludes'],
                                          tabular=config.get('tabular'),
-                                         prefer_text_twins=bool(config.get('prefer_text_twins', False)))
+                                         prefer_text_twins=bool(config.get('prefer_text_twins', False)),
+                                         include_agents_md=config.get('include_agents_md', False),
+                                         snapshot_folders=config.get('snapshot_folders', SNAPSHOT_FOLDERS))
         return result
     if args.command in ('prepara', 'aggiorna'):
         if args.command == 'prepara':
@@ -337,7 +349,9 @@ def run(args):
                           words=args.parole, fanout=args.rami, excludes=config.get('excludes', []) + args.escludi,
                           verify=args.verifica, max_mib=args.max_mib, force=args.ricostruisci,
                           tabular=config.get('tabular'),
-                          prefer_text_twins=bool(config.get('prefer_text_twins', False)))
+                          prefer_text_twins=bool(config.get('prefer_text_twins', False)),
+                          include_agents_md=config.get('include_agents_md', False),
+                          snapshot_folders=config.get('snapshot_folders', SNAPSHOT_FOLDERS))
     index = get_index(args)
     if not (index / 'atlas.sqlite').is_file():
         raise AtlasError('Index missing. Run init or update; from the repository pass --workspace workspaces/main.')
@@ -532,11 +546,11 @@ def query(a, index, role=None):
             raise AtlasError('overview takes at most FACET KEY VALUE.')
         scope = localize(index, [a.ambito])[0]
         if not a.voci:
-            return overview.summary(index, scope, a.max_chars, a.json, role=role)
+            return overview.summary(index, scope, a.max_chars, a.json, role=role, full=a.completo)
         data = overview.inventory(index, *a.voci, scope=scope, limit=a.limit, offset=a.offset, orphans=a.orfani,
                                   broken=a.rotti, to=localize(index, [a.verso])[0] if a.verso else None,
                                   source=localize(index, [a.da])[0] if a.da else None, metadata=a.metadati,
-                                  every=a.tutti, by=a.per, timeline=a.tempo, role=role)
+                                  every=a.tutti, by=a.per, timeline=a.tempo, role=role, full=a.completo)
         return data if a.json else overview.render(data, a.max_chars)
     if a.command == 'precedente':
         from . import precedents
@@ -579,6 +593,7 @@ def query(a, index, role=None):
                 return data | {'guidance': guidance}
             return (guides.format_chain(guidance) if guidance else '') + data
         a.command, a.ambito, a.limit = 'cerca', a.riferimento, 6
+        a.max_chars = a.max_chars or 1600
         a.tutti, a.edizione = False, None
         return query(a, index, role=role)
     if a.command == 'cerca':

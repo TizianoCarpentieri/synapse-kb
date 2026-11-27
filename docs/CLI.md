@@ -39,6 +39,44 @@ workspace, use its `python atlas.py` launcher. For advanced existing Atlas layou
 
 ## Common operations
 
+Connect a multi-turn harness to the persistent stdio server with
+`python atlas.py serve --workspace WORKSPACE`. The Python client exposes
+`call_tool("explore", {"reference": "folder"})` with the same role boundary.
+Folder pages list direct subfolders and source paths. Pass `continua_offset`
+as `offset` to continue, then read a relative path or its reference. A page
+defaults to 1600 characters as text and 6000 as JSON (`--json`, MCP and the
+Python client), because each JSON entry carries every node field.
+
+`consult --max-chars N` budgets the full text or formatted JSON result,
+including guidance, related evidence and table matches. A partial result
+identifies the need for more evidence. Read the displayed reference with the
+returned byte offset and the same neighbour setting to continue an excerpt.
+The workspace rules and role guidance determine citation style.
+
+`overview --json` includes exact coverage totals in `completeness.path_counts`
+and previews up to six paths per coverage category, six cross-format twin
+pairs (`twin_count` is the total) and four tables (`table_count`).
+`overview --full --json` expands the table catalogue, twins and coverage paths.
+`update` prepares the unfiltered root census aggregates for the current
+edition. Scoped and role-bound requests compute their own visible aggregates.
+
+To index project-specific `AGENTS.md` files as source material, set
+`include_agents_md = true` at the top level of `atlas.toml` and run
+`update`. Explicit exclusions continue to apply. The active workspace's
+instructions belong to its configuration.
+
+Folders named `backup`, `history` or `tmp` (any letter case, at any depth)
+are treated as copies of other files: the graph keeps their explicit links but
+proposes no lexical candidate to or from them, so dated copies cannot fill the
+related-evidence slots of the live document; search and read still reach them.
+Set `snapshot_folders` at the
+top level of `atlas.toml` to change the folder names, or to `[]` when such a
+folder holds original documents; the next `update` rebuilds the graph.
+
+```toml
+snapshot_folders = ["backup", "history", "tmp", "old"]
+```
+
 ```sh
 python atlas.py consult "words of the question" --workspace workspaces/main
 python atlas.py guide --set-file root-guide.txt --workspace workspaces/main

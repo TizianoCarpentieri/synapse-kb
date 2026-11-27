@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+Latency, token and answer-style fixes found by an A/B comparison of a harness
+consulting a large private workspace against the same harness on the raw
+filesystem:
+
+- **`consult` budget and single reading:** each selected passage is read once;
+  `--max-chars` now bounds the whole text or JSON result, including guidance,
+  related evidence and tabular matches. When evidence does not fit, `partial`
+  says so; a shortened passage keeps its exact normalized byte range, `offset`
+  and `continua_offset` within the same read window (`--neighbors 1` when it was
+  read with neighbours). The hard-coded "cite the reference and path" sentence
+  is gone: `RULES.md` and the active role's guidance set the citation style, and
+  MCP `initialize` / `SynapseClient.system_guidance()` include `RULES.md`
+  (owner sessions) or the role's voice and rules file (role sessions).
+- **Tabular probe speed and precision:** `tables.sqlite` gains `table_vocab`, a
+  term -> table pre-index read from the FTS5 indexes (built on ingestion; an
+  older index is migrated by the next `update`), so the consult probe opens only
+  the tables that can match instead of all of them. The fallback for mixed
+  prose+table questions needs two specific words of the question in the same
+  row, ranked by BM25: words used by over 1% of the collection's passages (at
+  least 50) are its everyday vocabulary and never count, and accents fold as in
+  FTS5. Single-word matches are no longer offered as hints.
+- **Snapshot copies in the graph:** sources inside `backup`, `history` or `tmp`
+  folders keep their explicit links, but no lexical candidate is proposed to or
+  from them, so dated copies no longer fill the related evidence of the live
+  document. `snapshot_folders` in `atlas.toml` changes the names (`[]` turns it
+  off); the policy is recorded with the graph and a change rebuilds it.
+- **Fast `overview`:** root census aggregates are materialized by `update`; the
+  compact JSON returns exact totals in `completeness.path_counts`, `table_count`
+  and `twin_count` with short previews, and `--full` / `--completo` (MCP `full`)
+  returns every path, table and twin pair exactly as before.
+- **Optional Obsidian export:** vault note names stay under the Windows path
+  limit (hashed when needed, reserved device names escaped), and a file-system
+  error in the vault is reported in `visuals.obsidian_error` instead of failing
+  `update`.
+- **Navigation without the shell:** folder pages in `explore` list real
+  sub-folders and documents through presentation groups; `explore --json` pages
+  with `continua_offset` (6000 characters by default, text pages stay at 1600);
+  `explore` is available in `SynapseClient` and as an MCP
+  tool; the workspace `AGENTS.md` template points to `serve` and to the
+  workspace tools instead of the source tree, and asks for one `read` call with
+  several references instead of one call per file. `include_agents_md = true` opts in
+  to indexing project `AGENTS.md` files. `SynapseClient.call_tool('overview')`
+  forwards every switch (`orphans`, `broken`, `to`, `from`, …).
+
 ## 0.5.0 — 2026-11-26
 
 Complete multi-structure, multi-role, and offline-calibrated release implementing

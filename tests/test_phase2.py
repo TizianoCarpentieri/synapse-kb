@@ -279,6 +279,19 @@ class Phase2RoleIsolationTests(unittest.TestCase):
 
     def test_external_role_zero_side_channel_isolation(self):
         role = roles.load_role(self.index, 'customer')
+        from atlas_core.client import SynapseClient
+        client = SynapseClient(self.work, role='customer')
+        args, children = {'max_chars': 600}, []
+        while True:
+            page = client.call_tool('explore', args)
+            children.extend(item['path'] for item in page['voci'])
+            if page['continua_offset'] is None:
+                break
+            self.assertGreater(page['continua_offset'], args.get('offset', 0))
+            args['offset'] = page['continua_offset']
+        self.assertIn('public', children)
+        self.assertNotIn('internal', children)
+        self.assertEqual(len(children), len(set(children)))
 
         # 1. Search & outside_filter never count or mention hidden docs
         res = view.find(self.index, 'ZQ99CANARY', scope='root', as_json=True, role=role)
@@ -413,11 +426,28 @@ class Phase2RoleIsolationTests(unittest.TestCase):
             line = buf.readline().decode('utf-8')
             return json.loads(line)
 
+        # The answer style comes from configuration: workspace RULES.md for the owner, the role's own
+        # voice and rules file for a role session. No citation instruction is hard-coded on top of them.
+        (self.work / 'RULES.md').write_text('WORKSPACE_RULES_CANARY: cite folder and line.', encoding='utf-8')
         srv_ext = Server(self.index, self.work, stdin=io.BytesIO(), stdout=io.BytesIO(), role_name='customer')
         init_res = rpc(srv_ext, 'initialize', {}, 1)
         instr = init_res['result']['instructions']
         self.assertIn('Never disclose internal procedures', instr)
+        self.assertIn('Polite customer-facing support.', instr)
         self.assertNotIn('ROOT_INTERNAL_GUIDE', instr)
+        self.assertNotIn('WORKSPACE_RULES_CANARY', instr)
+        self.assertNotIn('Cite what you read', instr)
+        from atlas_core.client import SynapseClient
+        role_prompt = SynapseClient(self.work, role='customer').system_guidance()
+        self.assertIn('Polite customer-facing support.', role_prompt)
+        self.assertNotIn('WORKSPACE_RULES_CANARY', role_prompt)
+        self.assertIn('WORKSPACE_RULES_CANARY', SynapseClient(self.work).system_guidance())
+        self.assertIn('WORKSPACE_RULES_CANARY', rpc(Server(self.index, self.work, stdin=io.BytesIO(), stdout=io.BytesIO()),
+                                                    'initialize', {}, 1)['result']['instructions'])
+        for who in ('customer', 'operator'):
+            text = consult_mod.consult(self.index, 'return standard items 30 days', role=roles.load_role(self.index, who))
+            self.assertNotIn('Cite the reference and path', text)
+            self.assertIn('Role voice:', text)
 
         tools_ext = {t['name'] for t in rpc(srv_ext, 'tools/list', {}, 2)['result']['tools']}
         self.assertIn('consult', tools_ext)

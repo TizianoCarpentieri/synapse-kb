@@ -126,6 +126,13 @@ def completeness(db, index, scope):
               'not_extracted': unread, 'with_gaps': gaps, 'changed_since_index': changed, 'freshness_checked': checked,
               'complete': not (unread or gaps or changed) and checked}
     result['statement'] = _statement(result)
+    if scope.get('compact_coverage'):
+        fields = ('tabular_sources', 'skipped_twins', 'not_extracted', 'with_gaps', 'changed_since_index')
+        result['path_counts'] = {key: len(result[key]) for key in fields}
+        for key in fields:
+            result[key] = result[key][:6]
+        if any(total > 6 for total in result['path_counts'].values()):
+            result['more_paths'] = 'overview --full --json (use the same scope)'
     return result
 
 
@@ -186,8 +193,10 @@ def _listing(db, index, where, params, limit, offset, extend=None):
 
 
 def _result(db, index, facet, scope, **values):
-    return {'facet': facet, 'scope': scope['label'], 'method': METHOD[FACETS[facet]],
-            'completeness': completeness(db, index, scope)} | values
+    result = {'facet': facet, 'scope': scope['label'], 'method': METHOD[FACETS[facet]]} | values
+    if not scope.get('aggregates_only'):
+        result['completeness'] = completeness(db, index, scope)
+    return result
 
 
 def _fields(db, index, scope, key, value, limit, offset):
@@ -293,13 +302,17 @@ def _links(db, index, scope, limit, offset, orphans, broken, to, source, role=No
         rows, total, cursor = _listing(db, index, "c.facet='link' AND c.sid=?", [node['sid']], limit, offset, extend)
         return _result(db, index, 'links', scope, view='from', rows=rows, total=total, continua_offset=cursor)
     totals = {'links': 0, 'resolved': 0, 'missing': 0, 'ambiguous': 0, 'external': 0}
-    for row in db.execute(f'SELECT c.state,c.target FROM census c JOIN sources s ON s.id=c.sid WHERE {where}', params):
-        totals['links'] += 1
-        st = row['state']
-        if vis is not None and row['target'] is not None and row['target'] not in vis:
-            st = 'missing'
+    state = 'c.state'
+    state_params = []
+    if vis is not None:
+        state_params = sorted(vis)
+        slots = ','.join('?' for _ in state_params)
+        state = f"CASE WHEN c.target IS NOT NULL AND c.target NOT IN ({slots}) THEN 'missing' ELSE c.state END"
+    for st, count in db.execute(f'SELECT {state},count(*) FROM census c JOIN sources s ON s.id=c.sid WHERE {where} GROUP BY 1',
+                                [*state_params, *params]):
+        totals['links'] += count
         if st in totals:
-            totals[st] += 1
+            totals[st] += count
     if vis is not None:
         vis_list = sorted(vis)
         v_sql = f"AND c.target IN ({','.join('?' for _ in vis_list)})" if vis_list else 'AND 0'
@@ -423,7 +436,7 @@ def _sources(db, index, scope, key, limit, offset):
 
 
 def inventory(index, facet=None, key=None, value=None, scope='root', limit=100, offset=0, *,
-              orphans=False, broken=False, to=None, source=None, metadata=False, every=False, by=None, timeline=False, role=None):
+              orphans=False, broken=False, to=None, source=None, metadata=False, every=False, by=None, timeline=False, role=None, full=False):
     """One facet of the collection, complete: groups with counts, or the rows behind one count."""
     if facet is None:
         raise AtlasError('Name a facet: ' + ', '.join(sorted(set(FACETS))) + ', or a reading lens.')
@@ -441,6 +454,7 @@ def inventory(index, facet=None, key=None, value=None, scope='root', limit=100, 
             raise AtlasError(f'Unknown facet or lens: {facet}. Facets: fields, links, dates, names, relations, sources'
                              + ('' if (role is not None and role.exposure.get('readings', False) is False) else readings.lens_hint(db)) + '.')
         scope = scope_of(db, scope, role=role)
+        scope['compact_coverage'] = not full
         kind = FACETS[name]
         canonical = next(k for k, v in FACETS.items() if v == kind)
         if kind == 'field':
@@ -464,15 +478,44 @@ def _headings(db, sid, limit=8):
                                      (sid, limit))]
 
 
-def summary(index, scope='root', budget=6000, as_json=False, role=None):
+def census_summary(db, index, scope):
+    """Only indexed census aggregates. Coverage, tables and human observations stay live."""
+    scope = scope | {'aggregates_only': True}
+    where, params = _rows_where(scope)
+    keys = [dict(r) for r in db.execute(
+        'SELECT c.key key,count(DISTINCT c.sid) documents,count(DISTINCT c.value) distinct_values '
+        f"FROM census c JOIN sources s ON s.id=c.sid WHERE c.facet='field' AND {where} GROUP BY c.key "
+        'ORDER BY documents DESC,c.key LIMIT 24', params)]
+    fields = []
+    for item in keys[:12]:
+        fields += [{'key': item['key'], 'value': r['value'], 'documents': r['documents']} for r in db.execute(
+            'SELECT c.value value,count(DISTINCT c.sid) documents FROM census c JOIN sources s ON s.id=c.sid '
+            f"WHERE c.facet='field' AND {where} AND c.key=? GROUP BY c.value ORDER BY documents DESC,c.value LIMIT 8",
+            [*params, item['key']])]
+    links = _links(db, index, scope, 8, 0, False, False, None, None)
+    orphans = _links(db, index, scope, 1, 0, True, False, None, None)['total']
+    years = lambda metadata: _dates(db, index, scope, None, 100, 0, metadata)['groups']
+    relations = {r['value']: r['rows'] for r in _relations(db, index, scope, None, 100, 0)['groups']}
+    return {'field_keys': keys, 'fields': fields,
+            'links': links['totals'] | {'orphans': orphans, 'most_cited': links['groups']},
+            'time': {'document_dates': _document_dates(db, scope), 'years': years(False), 'metadata_years': years(True)},
+            'names': _name_groups(db, scope, 24), 'relations': relations}
+
+
+def summary(index, scope='root', budget=6000, as_json=False, role=None, *, full=False):
     """The map of content: what the collection holds, what it states about itself, what was not read."""
     if not 1200 <= budget <= 200000:
         raise AtlasError('overview: --max-chars 1200–200000.')
     with connect(index) as db:
+        db.execute('BEGIN')
         _census(db)
         scope = scope_of(db, scope, role=role)
+        scope['compact_coverage'] = not full
         done = completeness(db, index, scope)
-        where, params = _rows_where(scope)
+        stored = None
+        if role is None and scope['where'] == '1' and meta(db, 'root_summary_edition') == done['edition']:
+            stored = meta(db, 'root_census_summary_v1')
+        facets = json.loads(stored) if stored is not None else census_summary(db, index, scope)
         sources = db.execute(f"SELECT s.id,s.path,s.status,s.words,s.kind FROM sources s WHERE {scope['where']} ORDER BY s.path",
                              scope['params']).fetchall()
         dates = {r['sid']: r['value'] for r in db.execute(
@@ -485,35 +528,21 @@ def summary(index, scope='root', budget=6000, as_json=False, role=None):
                                        {'sources': 0, 'words': 0, 'documents': [], 'omitted': 0})
             entry['sources'] += 1
             entry['words'] += row['words'] or 0
-            if len(entry['documents']) < 60:
+            if len(entry['documents']) < (60 if full else 6):
                 entry['documents'].append({'path': row['path'], 'words': row['words'] or 0, 'status': row['status'],
                                            'date': dates.get(row['id']), 'headings': _headings(db, row['id'])})
             else:
                 entry['omitted'] += 1
-        keys = [dict(r) for r in db.execute(
-            'SELECT c.key key,count(DISTINCT c.sid) documents,count(DISTINCT c.value) distinct_values '
-            f"FROM census c JOIN sources s ON s.id=c.sid WHERE c.facet='field' AND {where} GROUP BY c.key "
-            'ORDER BY documents DESC,c.key LIMIT 24', params)]
-        fields = []
-        for item in keys[:12]:
-            fields += [{'key': item['key'], 'value': r['value'], 'documents': r['documents']} for r in db.execute(
-                'SELECT c.value value,count(DISTINCT c.sid) documents FROM census c JOIN sources s ON s.id=c.sid '
-                f"WHERE c.facet='field' AND {where} AND c.key=? GROUP BY c.value ORDER BY documents DESC,c.value LIMIT 8",
-                [*params, item['key']])]
-        links = _links(db, index, scope, 8, 0, False, False, None, None, role=role)
-        orphans = _links(db, index, scope, 1, 0, True, False, None, None, role=role)['total']
-        years = lambda metadata: _dates(db, index, scope, None, 100, 0, metadata)['groups']
-        relations = {r['value']: r['rows'] for r in _relations(db, index, scope, None, 100, 0)['groups']}
         from . import memory, readings
         notes_counts = {}
         if memory.exists(db):
             for nr in memory.notes(index, role=role):
                 notes_counts[nr['status']] = notes_counts.get(nr['status'], 0) + 1
         tab_prefix = scope['label'] if scope['where'].startswith('(s.id=?)') or scope['where'] == 's.id=?' else scope['folder']
-        tab_summary = tables.overview_tables(
+        tab_summary, table_count = tables.overview_page(
             index,
             scope_prefix='' if scope['label'] == 'whole collection' else tab_prefix.split(' · ')[0],
-            allowed_paths=role,
+            allowed_paths=role, limit=None if full else 4,
         )
         twins = json.loads(meta(db, 'twins', '[]'))
         if role is not None:
@@ -523,19 +552,14 @@ def summary(index, scope='root', budget=6000, as_json=False, role=None):
             if (role is not None and role.exposure.get('readings', False) is False)
             else readings.overview(db, index, scope, role=role)
         )
-        data = {'scope': scope['label'],
+        data = facets | {'scope': scope['label'],
                 'collection': {'sources': len(sources), 'read': done['read'], 'passages': done['passages'],
                                'words': sum(r['words'] or 0 for r in sources), 'built': done['built'],
                                'kinds': dict(sorted(kinds.items(), key=lambda item: (-item[1], item[0])))},
                 'completeness': done,
-                'tables': tab_summary,
-                'cross_format_twins': twins,
+                'tables': tab_summary, 'table_count': table_count,
+                'cross_format_twins': twins if full else twins[:6], 'twin_count': len(twins),
                 'folders': [{'folder': name} | folders[name] for name in sorted(folders)],
-                'field_keys': keys, 'fields': fields,
-                'links': links['totals'] | {'orphans': orphans, 'most_cited': links['groups']},
-                'time': {'document_dates': _document_dates(db, scope), 'years': years(False), 'metadata_years': years(True)},
-                'names': _name_groups(db, scope, 24),
-                'relations': relations,
                 'notes': notes_counts,
                 'readings': readings_ov}
     return data if as_json else render_summary(data, budget)
@@ -587,6 +611,9 @@ def render_summary(data, budget):
         for tw in data['cross_format_twins'][:10]:
             state = 'skipped (prefer_text_twins)' if tw['skipped'] else 'both indexed'
             twblock.append(f"- {tw['pdf']} ↔ {tw['text']} ({state})")
+        shown = min(10, len(data['cross_format_twins']))
+        if data.get('twin_count', shown) > shown:
+            twblock.append(f"{data['twin_count'] - shown} more pair(s): overview --full --json.")
         sections.append(twblock)
     contents = ['## Contents — headings the documents state themselves']
     for folder in data['folders']:
@@ -734,6 +761,7 @@ def hints(index, query, scope='root', limit=6, role=None):
         with connect(index) as db:
             _census(db)
             scope = scope_of(db, scope, role=role)
+            scope['compact_coverage'] = True
             where, params = _rows_where(scope)
             slots = ','.join('?' for _ in terms)
             used = set()

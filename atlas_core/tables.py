@@ -12,6 +12,7 @@ import csv
 from datetime import date, datetime, timedelta
 import fnmatch
 import hashlib
+from itertools import combinations
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -25,11 +26,13 @@ import unicodedata
 import zipfile
 from xml.etree import ElementTree as ET
 
-from .common import AtlasError, clean, digest, json_text, query_words, stem_prefix
+from .common import DOMAIN_GENERIC, AtlasError, clean, digest, json_text, query_words, stem_prefix
 from .extract import R, S, archive, encoding as detect_encoding, relationships, xml as read_xml
 
 TABLES_DB = 'tables.sqlite'
 SCHEMA_VERSION = '1'
+# Version of `table_vocab`, the term -> table pre-index the consult probe reads first.
+VOCAB_VERSION = '1'
 TABULAR_EXTS = frozenset({'.csv', '.tsv', '.xlsx', '.xls'})
 DEFAULT_MIN_ROWS = 200
 DEFAULT_MIN_BYTES = 512 * 1024
@@ -95,6 +98,12 @@ CREATE TABLE IF NOT EXISTS table_columns (
     PRIMARY KEY(table_name, ord)
 );
 CREATE INDEX IF NOT EXISTS tc_name ON table_columns(table_name, col_name);
+CREATE TABLE IF NOT EXISTS table_vocab (
+    term TEXT NOT NULL,
+    table_name TEXT NOT NULL,
+    rows INTEGER NOT NULL,
+    PRIMARY KEY(term, table_name)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS table_joins (
     left_table TEXT NOT NULL,
     left_col TEXT NOT NULL,
@@ -673,6 +682,101 @@ def _iter_xlsx_sheet_rows(z, part: str, ss: _SharedStrings, date_xfs: set[int], 
 
 # --- Core table ingestion into `_atlas/tables.sqlite` ------------------------
 
+def _fold(term: str) -> str:
+    """A query word as the FTS5 tokenizer stores it (`unicode61 remove_diacritics 2`)."""
+    return ''.join(c for c in unicodedata.normalize('NFKD', term.lower()) if not unicodedata.combining(c))
+
+
+def _probe_columns(fts_cols: list[dict]) -> tuple[list[str], str]:
+    """Columns the consult probe matches: high-signal key/title/category columns when the table has others too."""
+    hi_cols = [c['col_name'] for c in fts_cols if c['fts_weight'] >= 4.0]
+    if hi_cols and len(hi_cols) < len(fts_cols):
+        return hi_cols, '{' + ' '.join(hi_cols) + '} : '
+    return [c['col_name'] for c in fts_cols], ''
+
+
+def _index_vocab(tdb, table_name: str, fts_table: str | None, probe_cols: list[str]):
+    """Record which terms the probe columns of one table hold, and in how many rows (summed over columns)."""
+    tdb.execute('DELETE FROM table_vocab WHERE table_name=?', (table_name,))
+    if not fts_table or not probe_cols:
+        return
+    tdb.execute('DROP TABLE IF EXISTS temp.atlas_vocab')
+    tdb.execute(f'CREATE VIRTUAL TABLE temp.atlas_vocab USING fts5vocab(main, "{fts_table}", "col")')
+    try:
+        slots = ','.join('?' for _ in probe_cols)
+        tdb.execute(f'INSERT INTO table_vocab SELECT term, ?, sum(doc) FROM temp.atlas_vocab '
+                    f'WHERE col IN ({slots}) GROUP BY term', [table_name, *probe_cols])
+    finally:
+        tdb.execute('DROP TABLE temp.atlas_vocab')
+
+
+def ensure_vocab(index: Path) -> bool:
+    """Build `table_vocab` for an index made before it existed (or by another VOCAB_VERSION). True when rebuilt."""
+    if not has_tables(index):
+        return False
+    with connect_tables(index, write=True) as tdb:
+        row = tdb.execute("SELECT value FROM meta WHERE key='vocab_version'").fetchone()
+        if row and row[0] == VOCAB_VERSION:
+            return False
+        tdb.execute('BEGIN IMMEDIATE')
+        tdb.execute('DELETE FROM table_vocab')
+        for tm in tdb.execute('SELECT name, fts_table FROM tables_catalog WHERE fts_table IS NOT NULL').fetchall():
+            fts_cols = [c for c in _table_columns(tdb, tm['name']) if c['in_fts']]
+            _index_vocab(tdb, tm['name'], tm['fts_table'], _probe_columns(fts_cols)[0])
+        tdb.execute("INSERT OR REPLACE INTO meta VALUES('vocab_version', ?)", (VOCAB_VERSION,))
+        tdb.commit()
+    return True
+
+
+class _TermIndex:
+    """Which candidate tables can match the query, read from `table_vocab` in one pass."""
+
+    def __init__(self, tdb, tokens):
+        self.folded = {t: _fold(t) for t in tokens}
+        terms = sorted(set(self.folded.values()))
+        self.rows = defaultdict(dict)
+        for term, table, rows in tdb.execute(
+                f'SELECT term, table_name, rows FROM table_vocab WHERE term IN ({",".join("?" for _ in terms)})', terms):
+            self.rows[table][term] = rows
+        # Prefix forms exactly as `_fts_expr(prefix=True)` writes them.
+        self.prefixed = {}
+        for t in tokens:
+            if len(t) >= 4 and t.isascii() and t.isalpha():
+                stem = stem_prefix(t)
+                self.prefixed[t] = {r[0] for r in tdb.execute(
+                    'SELECT DISTINCT table_name FROM table_vocab WHERE term >= ? AND term < ?', (stem, stem + '\U0010ffff'))}
+
+    def count(self, table, token):
+        return self.rows.get(table, {}).get(self.folded[token], 0)
+
+    def may_match(self, table, tokens, prefix):
+        return all(self.count(table, t) or (prefix and table in self.prefixed.get(t, ())) for t in tokens)
+
+
+def _ready_vocab(tdb):
+    row = tdb.execute("SELECT value FROM meta WHERE key='vocab_version'").fetchone()
+    return bool(row and row[0] == VOCAB_VERSION)
+
+
+def _collection_generic(index: Path, tokens) -> set:
+    """Query words so frequent in the prose of this collection (over 1% of passages, at least 50)
+    that they are its everyday vocabulary, not evidence that a table answers the question."""
+    if not tokens:
+        return set()
+    from .index import connect, meta
+    found = set()
+    with connect(index) as db:
+        total = meta(db, 'passages')
+        total = int(total) if total is not None else db.execute('SELECT count(*) FROM search_docsize').fetchone()[0]
+        limit = max(50, total // 100)
+        for t in tokens:
+            seen = db.execute('SELECT count(*) FROM (SELECT 1 FROM search WHERE search MATCH ? LIMIT ?)',
+                              ('"' + t.replace('"', '""') + '"', limit + 1)).fetchone()[0]
+            if seen > limit:
+                found.add(t)
+    return found
+
+
 def _drop_table_artifacts(tdb, name: str):
     row = tdb.execute('SELECT data_table, fts_table FROM tables_catalog WHERE name=?', (name,)).fetchone()
     if row:
@@ -680,6 +784,7 @@ def _drop_table_artifacts(tdb, name: str):
             tdb.execute(f'DROP TABLE IF EXISTS "{row["fts_table"]}"')
         tdb.execute(f'DROP TABLE IF EXISTS "{row["data_table"]}"')
         tdb.execute('DELETE FROM table_columns WHERE table_name=?', (name,))
+        tdb.execute('DELETE FROM table_vocab WHERE table_name=?', (name,))
         tdb.execute('DELETE FROM table_joins WHERE left_table=? OR right_table=?', (name, name))
         tdb.execute('DELETE FROM tables_catalog WHERE name=?', (name,))
 
@@ -993,6 +1098,9 @@ def _ingest_stream(tdb, table_name: str, source_path: str, source_sha: str, shee
           r['is_filterable'], r.get('in_fts', 0), r.get('fts_weight', 1.0),
           json_text(r['top_values'])) for r in col_records],
     )
+    probe_cols = _probe_columns([{'col_name': r['col_name'], 'fts_weight': r.get('fts_weight', 1.0)}
+                                 for r in col_records if r.get('in_fts')])[0]
+    _index_vocab(tdb, table_name, actual_fts, probe_cols)
     return {'name': table_name, 'rows': row_count, 'cols': col_count, 'warnings': warnings}
 
 
@@ -2006,6 +2114,17 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
     direct_tables = set()
     with connect_tables(index) as tdb:
         tables = [dict(r) for r in tdb.execute('SELECT * FROM tables_catalog ORDER BY row_count ASC')]
+        columns = defaultdict(list)
+        for r in tdb.execute('SELECT * FROM table_columns ORDER BY table_name, ord'):
+            columns[r['table_name']].append(dict(r))
+        # With the vocabulary, one B-tree lookup names the tables that can match; the others are not
+        # opened at all. Without it (an index built before it existed) every table is probed.
+        vocab = _TermIndex(tdb, tokens) if _ready_vocab(tdb) else None
+        # Partial matches need two specific words in one row: never the everyday words of the collection.
+        specific = [t for t in tokens[:8] if len(t) >= 4 and _fold(t) not in DOMAIN_GENERIC]
+        if len(tokens) > 2 and len(specific) >= 2:
+            generic = _collection_generic(index, specific)
+            specific = [t for t in specific if t not in generic]
         visible_by_name = {}
         for tm in tables:
             if not _allowed(tm['source_path'], allowed_paths, tm['name']):
@@ -2013,7 +2132,7 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
             if scope_prefix and not (tm['source_path'] == scope_prefix or tm['source_path'].startswith(scope_prefix.rstrip('/') + '/')):
                 continue
             visible_by_name[tm['name'].casefold()] = tm
-            cols = _table_columns(tdb, tm['name'])
+            cols = columns[tm['name']]
             sample_rows = []
             mode = ''
             if tm['fts_table']:
@@ -2022,57 +2141,43 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                 score_expr = f'bm25("{tm["fts_table"]}", {weights})' if weights else '0'
                 # Probe only high-signal key/title/category columns (weight >= 4.0) when
                 # present, avoiding noisy matches buried inside long prose descriptions.
-                hi_cols = [c['col_name'] for c in fts_cols if c['fts_weight'] >= 4.0]
-                col_prefix = ('{' + ' '.join(hi_cols) + '} : ') if (hi_cols and len(hi_cols) < len(fts_cols)) else ''
-                probe_query_text = query
-                for mname, pref in (('conjunctive', False), ('prefix_conjunctive', True)):
-                    expr = col_prefix + '(' + _fts_expr(tokens, prefix=pref) + ')' if col_prefix else _fts_expr(tokens, prefix=pref)
-                    rows = tdb.execute(
+                col_prefix = _probe_columns(fts_cols)[1]
+
+                def match(terms, prefix=False, tm=tm, col_prefix=col_prefix, score_expr=score_expr):
+                    expr = _fts_expr(list(terms), prefix=prefix)
+                    return tdb.execute(
                         f'SELECT t0._rowid_src, t0.* FROM "{tm["fts_table"]}" f '
                         f'JOIN "{tm["data_table"]}" t0 ON t0.rowid = f.rowid '
                         f'WHERE "{tm["fts_table"]}" MATCH ? ORDER BY {score_expr}, t0.rowid LIMIT ?',
-                        (expr, limit),
+                        (f'{col_prefix}({expr})' if col_prefix else expr, limit),
                     ).fetchall()
+
+                probe_query_text = query
+                for mname, pref in (('conjunctive', False), ('prefix_conjunctive', True)):
+                    if vocab is not None and not vocab.may_match(tm['name'], tokens, pref):
+                        continue
+                    rows = match(tokens, pref)
                     if rows:
                         sample_rows = rows
                         mode = mname
                         break
-                # Mixed prose+table queries (e.g. "tax deduction solar panel"): if full AND
-                # has 0 hits, probe high-signal columns with the distinctive terms present here.
-                if not sample_rows and len(tokens) >= 2:
-                    present = []
-                    for tok in tokens[:8]:
-                        if len(tok) < 4:
-                            continue
-                        safe = '"' + tok.replace('"', '""') + '"'
-                        probe_tok = (col_prefix + safe) if col_prefix else safe
-                        cnt = len(tdb.execute(
-                            f'SELECT rowid FROM "{tm["fts_table"]}" WHERE "{tm["fts_table"]}" MATCH ? LIMIT 201',
-                            (probe_tok,),
-                        ).fetchall())
-                        if cnt > 0:
-                            present.append((cnt, -len(tok), tok))
-                    if present:
-                        present.sort()
-                        # Prefer rarest tokens (<= 200 hits); keep broader high-signal token only if needed
-                        rare = [t for c, _, t in present if c <= 200][:3]
-                        chosen_toks = rare or [present[0][2]]
-                        for op, tag in ((' AND ', 'matching_terms: '), (' OR ', 'any_matching_term: ')):
-                            if op == ' OR ' and len(chosen_toks) < 2:
-                                break
-                            inner = op.join('"' + t.replace('"', '""') + '"' for t in chosen_toks)
-                            expr = f'{col_prefix}({inner})' if col_prefix else inner
-                            rows = tdb.execute(
-                                f'SELECT t0._rowid_src, t0.* FROM "{tm["fts_table"]}" f '
-                                f'JOIN "{tm["data_table"]}" t0 ON t0.rowid = f.rowid '
-                                f'WHERE "{tm["fts_table"]}" MATCH ? ORDER BY {score_expr}, t0.rowid LIMIT ?',
-                                (expr, limit),
-                            ).fetchall()
-                            if rows:
-                                sample_rows = rows
-                                mode = tag + ' '.join(chosen_toks)
-                                probe_query_text = ' '.join(chosen_toks) if op == ' AND ' else chosen_toks[0]
-                                break
+                # Mixed prose+table question: two specific words of the question in the same row of the
+                # probed columns. FTS5 states the co-occurrence; BM25 picks the rows.
+                if not sample_rows and len(tokens) > 2 and len(specific) >= 2:
+                    if vocab is not None:
+                        present = [t for t in specific if vocab.count(tm['name'], t)]
+                    else:
+                        present = [t for t in specific if tdb.execute(
+                            f'SELECT 1 FROM "{tm["fts_table"]}" WHERE "{tm["fts_table"]}" MATCH ? LIMIT 1',
+                            (f'{col_prefix}({_fts_expr([t])})' if col_prefix else _fts_expr([t]),)).fetchone()]
+                    combos = ([tuple(present[:4])] if len(present) >= 3 else []) + list(combinations(present[:4], 2))
+                    for combo in combos[:7]:
+                        rows = match(combo)
+                        if rows:
+                            sample_rows = rows
+                            probe_query_text = ' '.join(combo)
+                            mode = 'matching_terms: ' + probe_query_text
+                            break
             else:
                 # Key-only indexed probe for non-FTS fact tables (e.g. exact SKU/code lookup)
                 key_cols = [c['col_name'] for c in cols if c['is_key_candidate'] or c['distinct_count'] > MAX_FILTER_DISTINCT][:2]
@@ -2190,17 +2295,21 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
 
 
 def overview_tables(index: Path, scope_prefix: str = '', allowed_paths=None) -> list[dict]:
+    return overview_page(index, scope_prefix, allowed_paths)[0]
+
+
+def overview_page(index, scope_prefix='', allowed_paths=None, limit=None):
     """Compact summary of visible tables for `overview` and `_atlas/panorama.md`."""
     if not has_tables(index):
-        return []
+        return [], 0
     out = []
     with connect_tables(index) as tdb:
         rows = [dict(r) for r in tdb.execute('SELECT * FROM tables_catalog ORDER BY source_path, name')
                 if _allowed(r['source_path'], allowed_paths, r['name'])]
         visible = {r['name'] for r in rows}
-        for r in rows:
-            if scope_prefix and not (r['source_path'] == scope_prefix or r['source_path'].startswith(scope_prefix.rstrip('/') + '/')):
-                continue
+        if scope_prefix:
+            rows = [r for r in rows if r['source_path'] == scope_prefix or r['source_path'].startswith(scope_prefix.rstrip('/') + '/')]
+        for r in rows[:limit]:
             cols = _table_columns(tdb, r['name'])
             cat_groups = [
                 {'column': c['col_name'], 'distinct': c['distinct_count'], 'top': json.loads(c['top_values'])[:5]}
@@ -2228,7 +2337,7 @@ def overview_tables(index: Path, scope_prefix: str = '', allowed_paths=None) -> 
                 'numeric_ranges': num_ranges,
                 'candidate_joins': joins,
             })
-    return out
+    return out, len(rows)
 
 
 def preview_source(index: Path, source_path: str, budget: int = 8000, as_json: bool = False, allowed_paths=None):

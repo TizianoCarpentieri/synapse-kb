@@ -252,6 +252,10 @@ class TabularEngineTests(unittest.TestCase):
         self.assertEqual(res_key['outside_filter']['top_locations'], [])
 
     def test_federated_consult_read_preview_and_mcp_tools(self):
+        self.assertFalse(tables.probe(self.idx, 'industrial unrelated procedure'))
+        partial = tables.probe(self.idx, 'industrial unrelated widget')
+        self.assertEqual(partial[0]['match_mode'], 'matching_terms: industrial widget')
+        self.assertTrue(partial[0]['sample_rows'])
         c = consult.consult(self.idx, 'industrial widget', as_json=True)
         self.assertTrue(c['passages'])
         self.assertTrue(c['tabular_matches'])
@@ -329,6 +333,80 @@ class TabularEngineTests(unittest.TestCase):
         with self.assertRaises(Exception) as ctx:
             tables.count_table(self.idx, 'left_m2m', joins=['right_m2m'])
         self.assertIn('many_to_many', str(ctx.exception))
+
+
+class TabularProbeTests(unittest.TestCase):
+    """The consult probe: a term vocabulary in front of FTS5, and partial hints only on specific words."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.docs, ws = base / 'docs', base / 'ws'
+        (self.docs / 'catalog').mkdir(parents=True)
+        (self.docs / 'support').mkdir(parents=True)
+        (self.docs / 'faq').mkdir(parents=True)
+        items = ['sku,name,category']
+        for i in range(300):
+            name = ('Scaldabagno elettrico Ariston 80 litri' if i % 50 == 7 else
+                    'Caffè espresso macchina Rossa' if i % 50 == 9 else f'Lampada LED modello {i}')
+            items.append(f'S{i:05d},{name},Casa')
+        (self.docs / 'catalog' / 'appliances.csv').write_text('\n'.join(items) + '\n', encoding='utf-8')
+        notes = ['ticket,nota']
+        for i in range(250):
+            notes.append(f'T{i:05d},' + ('Il cliente lamenta un disservizio' if i < 10 else f'Nessuna nota {i}'))
+        (self.docs / 'support' / 'tickets.csv').write_text('\n'.join(notes) + '\n', encoding='utf-8')
+        # "cliente" is the everyday vocabulary of this collection: 60 of its passages use it.
+        for i in range(60):
+            (self.docs / 'faq' / f'f{i:02d}.md').write_text(f'# Domanda {i}\n\nIl cliente chiede il servizio {i}.\n',
+                                                            encoding='utf-8')
+        workspace.init_workspace(ws, source=self.docs)
+        self.idx = ws / '_atlas'
+        cli.update(self.docs, self.idx)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def hints(self, query):
+        return [(h['table'], h['match_mode']) for h in tables.probe(self.idx, query)]
+
+    def vocabulary(self):
+        with tables.connect_tables(self.idx) as tdb:
+            version = tdb.execute("SELECT value FROM meta WHERE key='vocab_version'").fetchone()
+            return (version and version[0]), tdb.execute('SELECT * FROM table_vocab ORDER BY term, table_name').fetchall()
+
+    def test_the_vocabulary_counts_rows_and_an_older_index_is_migrated_by_update(self):
+        version, rows = self.vocabulary()
+        self.assertEqual(version, tables.VOCAB_VERSION)
+        counts = {(r['term'], r['table_name']): r['rows'] for r in rows}
+        self.assertEqual(counts[('scaldabagno', 'appliances')], 6)
+        self.assertEqual(counts[('caffe', 'appliances')], 6)  # stored as the tokenizer folds it
+        with tables.connect_tables(self.idx, write=True) as tdb:
+            tdb.execute('DELETE FROM table_vocab')
+            tdb.execute("DELETE FROM meta WHERE key='vocab_version'")
+            tdb.commit()
+        cli.update(self.docs, self.idx)  # nothing changed in the sources
+        self.assertEqual(self.vocabulary(), (version, rows))
+
+    def test_partial_hints_need_two_specific_words_in_the_same_row(self):
+        self.assertEqual(self.hints('prezzo scaldabagno ariston'),
+                         [('appliances', 'matching_terms: scaldabagno ariston')])
+        # Accents fold as in FTS5, both ways.
+        self.assertEqual(self.hints('caffè macchina zzqx'), [('appliances', 'matching_terms: caffè macchina')])
+        self.assertEqual(self.hints('caffe macchina zzqx'), [('appliances', 'matching_terms: caffe macchina')])
+        # "cliente" and "lamenta" share rows, but "cliente" is everyday vocabulary here: no partial hint.
+        self.assertEqual(self.hints('cliente lamenta'), [('tickets', 'conjunctive')])
+        self.assertEqual(self.hints('cliente lamenta bolletta errata'), [])
+        self.assertEqual(self.hints('scaldabagno zzqx yyqv'), [])  # one specific word is not enough
+
+    def test_vocabulary_and_full_scan_give_the_same_hints(self):
+        queries = ['prezzo scaldabagno ariston', 'caffè macchina zzqx', 'cliente lamenta', 'lampada modello',
+                   'lampad model', 'cliente lamenta bolletta errata', 'S00007', 'zzqx']
+        fast = [tables.probe(self.idx, q) for q in queries]
+        with tables.connect_tables(self.idx, write=True) as tdb:
+            tdb.execute("UPDATE meta SET value='0' WHERE key='vocab_version'")
+            tdb.commit()
+        self.assertEqual([tables.probe(self.idx, q) for q in queries], fast)
+        self.assertTrue(any(fast))
 
 
 class XlsxStreamingTests(unittest.TestCase):

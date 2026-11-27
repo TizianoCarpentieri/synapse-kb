@@ -20,10 +20,30 @@ EXTRACTED_STATES = frozenset({'ok', 'vuoto', 'tabular'})
 ACCOUNTED_STATES = frozenset({'ok', 'vuoto', 'tabular', 'skipped_twin'})
 STOP = set('''a ad al alla alle allo ai agli anche ancora avere avendo che chi ci cio come con cosa da dal dalla dalle dei degli del della delle dello di do dove e ed era essere fa fra gli ha hai hanno ho i il in io la le lei lo loro lui ma mi mio ne nei nel nella nelle nello noi non o ogni per piu poco poi quale quando quanto queste questi questo qui se sei si sia siamo sono su sul sulla sulle tra tu un una uno vi voi the a an and are as at be been being by can could did do does each for from had has have how if in into is it its may more most no not of on or our out over should so some than that their them then there these they this those through to under up use used using was we were what when where which while who will with would you your also all about after before between only other such very much many been also che delle questo questa questi queste degli negli agli essere possono viene vengono modo esempio esempio esempio example examples return none true false def class function var const let public private void int new import from package end elif else print self value values data dati tipo type name nome tutti tutte tutto altra altro altri altre senza sullo dell nell all d l s t il le del della delle'''.split())
 GENERIC = set('introduzione conclusione conclusioni sintesi riassunto overview introduction conclusion summary note notes testo text contenuto content indice index untitled'.split())
+# Words that say nothing specific in a document collection (graph anchors, table hints).
+DOMAIN_GENERIC = STOP | GENERIC | set("document documents file files section sections page pages example examples note notes testo documento documenti sezione capitolo pagina pagine righe esempio informazione informazioni generale procedura procedure prerequisite prerequisites exception exceptions condition conditions conditional rule rules workflow workflows standard scope general prerequisito prerequisiti eccezione eccezioni condizione condizioni vincolo vincoli regola regole ambito verso presso tramite entro oltre sopra sotto contro durante mediante circa fino dopo prima davanti dietro attorno intorno lungo secondo attraverso nonostante malgrado oppure ovvero quindi dunque inoltre invece tuttavia percio pertanto comunque cioe ossia".split())
 
 
 class AtlasError(Exception):
     pass
+
+
+# Folder names that usually hold copies of other files (backups, editor history, scratch).
+# Workspaces override the list with `snapshot_folders` in atlas.toml; [] turns it off.
+SNAPSHOT_FOLDERS = ('backup', 'history', 'tmp')
+
+
+def snapshot_names(names):
+    """Validated, case-folded folder names: whole path components, never patterns."""
+    if not isinstance(names, (list, tuple)) or not all(
+            isinstance(n, str) and n.strip() and not set(n) & set('/\\*?[]') for n in names):
+        raise AtlasError('snapshot_folders: a list of folder names, e.g. ["backup", "history", "tmp"]; [] turns it off.')
+    return tuple(sorted({n.strip().casefold() for n in names}))
+
+
+def in_snapshot_folder(path, names=SNAPSHOT_FOLDERS):
+    """True when a folder of the relative path (not the file name) is one of `names`."""
+    return any(part.casefold() in names for part in path.split('/')[:-1])
 
 
 def sha_file(path: Path) -> str:

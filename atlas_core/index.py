@@ -14,7 +14,7 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
-from .common import (AtlasError, SCHEMA, VERSION, PROFILES, DEFAULT_PROFILE,
+from .common import (AtlasError, SCHEMA, SNAPSHOT_FOLDERS, VERSION, PROFILES, DEFAULT_PROFILE,
                      clean, digest, json_text, keywords, safe_child, search_body, sha_file)
 from .extract import extract
 from . import census, hygiene, tables
@@ -97,6 +97,12 @@ def meta(db, key, default=None):
 
 def set_meta(db, key, value):
     db.execute('INSERT OR REPLACE INTO meta VALUES(?,?)', (key, str(value)))
+
+
+def snapshot_folders(db):
+    """Folder names whose copies rank last in related evidence (workspace setting, else the default)."""
+    stored = meta(db, 'snapshot_folders')
+    return tuple(json.loads(stored)) if stored is not None else SNAPSHOT_FOLDERS
 
 
 def reference(db, nid, prefix='n'):
@@ -368,7 +374,7 @@ def rebuild_directories(db, fanout):
 
 def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=None,
           excludes=(), verify=False, max_mib=2048, progress=None, force=False,
-          tabular=None, prefer_text_twins=False):
+          tabular=None, prefer_text_twins=False, include_agents_md=False):
     root = root.resolve()
     if not root.is_dir():
         raise AtlasError('Cartella delle fonti assente: ' + str(root))
@@ -387,7 +393,12 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
     if not 40 <= config['words'] <= 2000 or not 3 <= config['fanout'] <= 64:
         raise AtlasError('Configurazione fuori intervallo: parole 40–2000; ramificazione 3–64.')
     tab_cfg = tables.tabular_config(tabular)
-    patterns = DEFAULT_EXCLUDES + list(excludes)
+    patterns = [p for p in DEFAULT_EXCLUDES if p != 'AGENTS.md' or include_agents_md is not True] + list(excludes)
+    workspace_guide = output.parent / 'AGENTS.md'
+    if include_agents_md is True and workspace_guide.is_relative_to(root) and (output.parent / 'atlas.toml').is_file():
+        workspace_guide = workspace_guide.relative_to(root).as_posix()
+    else:
+        workspace_guide = None
     ignore_file = root / '.atlasignore'
     if ignore_file.is_file():
         patterns += [s.strip() for s in ignore_file.read_text(encoding='utf-8-sig').splitlines()
@@ -414,7 +425,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
         # they point at is still indexed; afterwards nothing could recover the text.
         from .memory import capture_quotes
         capture_quotes(db, output)
-        inv_files = list(inventory(root, output, patterns))
+        inv_files = [(path, rel) for path, rel in inventory(root, output, patterns) if rel != workspace_guide]
         tabular_paths = tables.select_tabular(inv_files, tab_cfg)
         stem_twins = hygiene.find_stem_twins(inv_files)
         twin_aliases = {}
@@ -601,9 +612,11 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                 counters['rimossi'] += 1
         if tabular_changed:
             tables.detect_joins(output)
+        tables.ensure_vocab(output)  # no-op unless the vocabulary is missing or of another version
         rebuild_directories(db, config['fanout'])
         set_meta(db, 'twin_aliases', json_text(twin_aliases))
-        if meta(db, 'census') != census.VERSION:
+        census_changed = meta(db, 'census') != census.VERSION
+        if census_changed:
             # An index from an earlier release, or new extraction rules: unchanged sources
             # keep their text and passages, only what they state is recorded again.
             census.refresh(db, output, indexed)
@@ -633,8 +646,15 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
         set_meta(db, 'config', json_text(config))
         set_meta(db, 'profile', profile)
         set_meta(db, 'built', time.strftime('%Y-%m-%dT%H:%M:%S%z'))
+        previous_edition = meta(db, 'edition')
         set_meta(db, 'edition', time.time_ns())
+        from .overview import census_summary, scope_of
+        if (prose_changed or tabular_changed or census_changed or not previous_edition
+                or meta(db, 'root_summary_edition') != previous_edition or not meta(db, 'root_census_summary_v1')):
+            set_meta(db, 'root_census_summary_v1', json_text(census_summary(db, output, scope_of(db, 'root'))))
+        set_meta(db, 'root_summary_edition', meta(db, 'edition'))
         set_meta(db, 'exclusions', json_text(sorted(IGNORED) + patterns))
+        set_meta(db, 'passages', db.execute('SELECT count(*) FROM search_docsize').fetchone()[0])
         new_source_state = {r['path']: (r['sha'], r['status']) for r in db.execute('SELECT path,sha,status FROM sources')}
         added_paths = sorted(p for p in new_source_state if p not in old_source_state)
         updated_paths = sorted(p for p in new_source_state if p in old_source_state and new_source_state[p] != old_source_state[p])
@@ -665,7 +685,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
 
 def build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=None,
           excludes=(), verify=False, max_mib=2048, progress=None, force=False,
-          tabular=None, prefer_text_twins=False):
+          tabular=None, prefer_text_twins=False, include_agents_md=False):
     """One writer through database commit and publication of the visual preview."""
     root = root.resolve()
     target = (Path(output) if output else root / '_atlas').resolve()
@@ -689,4 +709,4 @@ def build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=N
         except OSError as exc:
             raise AtlasError('Preparazione già in corso su questo indice; riprovare alla fine.') from exc
         return _build(root, target, profile, words, fanout, excludes, verify, max_mib, progress, force,
-                      tabular=tabular, prefer_text_twins=prefer_text_twins)
+                      tabular=tabular, prefer_text_twins=prefer_text_twins, include_agents_md=include_agents_md)

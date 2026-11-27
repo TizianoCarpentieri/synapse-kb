@@ -336,10 +336,12 @@ def related(index, selectors, limit=6, role=None):
             return result
         vis_sids = role.visible_sids(db) if role is not None else None
         ids = set()
+        checked = {}
         for selector in selectors:
             node = resolve(db, selector, role=role)
             if node['sid']:
-                check_source(db, index, node['sid'], verify=True)
+                if node['sid'] not in checked:
+                    checked[node['sid']] = check_source(db, index, node['sid'], verify=True)
                 ids.update(r[0] for r in db.execute('SELECT id FROM nodes WHERE sid=? AND kind="passage" AND start>=? AND start<?',
                                                    (node['sid'], node['start'], node['end'])))
         if not ids:
@@ -382,7 +384,9 @@ def related(index, selectors, limit=6, role=None):
             if vis_sids is not None and dst['sid'] not in vis_sids:
                 continue
             try:
-                source = check_source(db, index, dst['sid'], verify=True)
+                if dst['sid'] not in checked:
+                    checked[dst['sid']] = check_source(db, index, dst['sid'], verify=True)
+                source = checked[dst['sid']]
             except AtlasError:
                 result['warnings'].append('Dependency source changed or unavailable; run update.')
                 continue

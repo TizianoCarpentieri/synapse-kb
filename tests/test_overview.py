@@ -139,6 +139,15 @@ class CensusTests(LifeCorpus):
         self.assertEqual([r['path'] for r in data['rows']],
                          ['journal/2024-02-03.md', 'journal/2025-03-10.md', 'notes.txt', 'wiki/index.md', 'wiki/orphan.md'])
 
+    def test_the_python_client_forwards_every_overview_switch(self):
+        from atlas_core.client import SynapseClient
+        kb = SynapseClient(None, index=self.index)
+        for args, kwargs in (({'orphans': True}, {'orphans': True}), ({'broken': True}, {'broken': True}),
+                             ({'to': 'wiki/people/marco.md'}, {'to': 'wiki/people/marco.md'}),
+                             ({'to': str(self.source / 'wiki/people/marco.md')}, {'to': 'wiki/people/marco.md'})):
+            self.assertEqual(kb.call_tool('overview', {'facet': 'links'} | args),
+                             overview.inventory(self.index, 'links', **kwargs), args)
+
     def test_broken_links_name_where_they_are_cited(self):
         data = overview.inventory(self.index, 'links', broken=True)
         self.assertEqual([(r['path'], r['target']) for r in data['rows']], [('wiki/index.md', 'ghost')])
@@ -247,6 +256,25 @@ class CensusTests(LifeCorpus):
 
 
 class SummaryTests(LifeCorpus):
+    def test_compact_coverage_and_materialized_counts_match_full_and_legacy(self):
+        for n in range(12):
+            put(self.source / f'archive/old-{n}.doc', 'unread fixture')
+        update(self.source, self.index)
+        pairs = [{'pdf': f'archive/scan-{n}.pdf', 'text': f'archive/scan-{n}.md', 'skipped': False} for n in range(8)]
+        with connect(self.index, write=True) as db:
+            db.execute("INSERT OR REPLACE INTO meta VALUES('twins', ?)", (json.dumps(pairs),))
+        compact = overview.summary(self.index, as_json=True)
+        full = overview.summary(self.index, as_json=True, full=True)
+        self.assertEqual(compact['completeness']['path_counts']['not_extracted'], 13)
+        self.assertEqual(len(compact['completeness']['not_extracted']), 6)
+        self.assertEqual(len(full['completeness']['not_extracted']), 13)
+        self.assertEqual((compact['twin_count'], len(compact['cross_format_twins'])), (8, 6))
+        self.assertEqual(full['cross_format_twins'], pairs)
+        self.assertIn('more pair(s): overview --full --json', overview.summary(self.index, budget=200000))
+        with connect(self.index, write=True) as db:
+            db.execute("DELETE FROM meta WHERE key='root_summary_edition'")
+        self.assertEqual(compact, overview.summary(self.index, as_json=True))
+
     def test_summary_names_every_facet_with_its_total(self):
         data = overview.summary(self.index, as_json=True)
         self.assertEqual(data['collection']['sources'], 10)
