@@ -1,5 +1,7 @@
 # Synapse KB — agent entry point
 
+For repository navigation see [PROJECT_INDEX.md](PROJECT_INDEX.md). For the latest field A/B benchmark findings and next engineering priorities see [AB_BENCHMARK_NOTES.md](AB_BENCHMARK_NOTES.md).
+
 This repository is a local tool that lets an agent consult a folder of documents
 and large tables with verifiable evidence: source paths, hashes, streaming SQL
 tables, cross-file exceptions, role-isolated visibility, shared notes, lexical

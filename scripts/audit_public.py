@@ -6,7 +6,8 @@ import subprocess
 
 BASE = Path(__file__).resolve().parents[1]
 ALLOWED_ROOTS = {'atlas_core', 'tests', 'scripts', 'docs', 'examples', 'licenses', '.github', 'schemas'}
-ALLOWED_FILES = {'README.md', 'README.it.md', 'AGENTS.md', 'LICENSE', 'NOTICE',
+ALLOWED_FILES = {'README.md', 'README.it.md', 'AGENTS.md', 'PROJECT_INDEX.md', 'AB_BENCHMARK_NOTES.md',
+                 'LICENSE', 'NOTICE',
                  'THIRD_PARTY_NOTICES.md', 'CONTRIBUTING.md', 'SECURITY.md', 'GOVERNANCE.md',
                  'CHANGELOG.md', 'pyproject.toml', 'requirements-dev.txt', 'pack.py', 'atlas.py',
                  '.gitignore', '.gitattributes', '.editorconfig', 'MANIFEST.in'}
