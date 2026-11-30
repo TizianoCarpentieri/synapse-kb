@@ -100,6 +100,45 @@ def timed(function, *args, **kwargs):
     return time.perf_counter() - start, result
 
 
+def peak_rss_mib():
+    try:
+        import resource
+        divisor = 2**20 if sys.platform == 'darwin' else 1024
+        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / divisor, 1)
+    except ImportError:
+        if sys.platform != 'win32':
+            return None
+        try:
+            import ctypes
+
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ('cb', ctypes.c_uint32),
+                    ('PageFaultCount', ctypes.c_uint32),
+                    ('PeakWorkingSetSize', ctypes.c_size_t),
+                    ('WorkingSetSize', ctypes.c_size_t),
+                    ('QuotaPeakPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+                    ('PagefileUsage', ctypes.c_size_t),
+                    ('PeakPagefileUsage', ctypes.c_size_t),
+                ]
+
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            psapi = ctypes.WinDLL('psapi', use_last_error=True)
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), ctypes.c_uint32]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+            counters = PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(counters)
+            if psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                return round(counters.PeakWorkingSetSize / 2**20, 1)
+        except (OSError, AttributeError):
+            return None
+        return None
+
+
 def scale_one(products, engine_path):
     core, index, graph, view, memory = engine(engine_path)
     rng = random.Random(11)
@@ -126,11 +165,7 @@ def scale_one(products, engine_path):
         rule = by_title[(sample[0][1], sample[0][2])]
         auto_t = [timed(memory.add_note, out, f'{corpus.products[n]} return window: verify the account first.', 'Check')[0] for n in range(3)]
         bound_t = [timed(memory.add_note, out, 'Bound observation.', 'Bound', [rule])[0] for _ in range(3)]
-        try:
-            import resource
-            peak = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
-        except ImportError:
-            peak = None
+        peak = peak_rss_mib()
         return {'engine': core.__version__, 'products': products, 'sources': built['fonti'], 'passages': built['passaggi'],
                 'index_seconds': round(build_s, 2), 'graph_seconds': round(graph_s, 2),
                 'edges': edges.get('edges_total', 0), 'edges_from_explicit_references': edges.get('edges_from_explicit_references'),

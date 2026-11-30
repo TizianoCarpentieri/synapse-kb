@@ -1,6 +1,6 @@
 # Synapse KB v0.6 Design Specification — Surgical Plan & `v0.7+` Reserve
 
-> **Status:** In progress — **`Step 1 (S1)` implemented** (`S1.1`–`S1.5`, branch `feat/v06-s1`); **`S2`–`S5` remain planned / not yet implemented**. Grounded in `v0.5.0` + post-release commit `94db118`, field A/B findings ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)), and direct code audits of `atlas_core/`.
+> **Status:** In progress — **`Step 1 (S1)`** (`S1.1`–`S1.5`) and **`Step 2 (S2)`** (`graph.py` Policy `v4`) **implemented** (branch `feat/v06-s2`); **`S3`–`S5` remain planned / not yet implemented**. Grounded in `v0.5.0` + post-release commit `94db118`, field A/B findings ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)), and direct code audits of `atlas_core/`.
 
 ---
 
@@ -59,15 +59,18 @@ All items below were verified directly against `atlas_core/` (commit `0f56b8b`):
   - Added `[exposure].explicit_links` (`"visible_only"` default in `external` and `team`, `true` in `admin`). When `notes` do not expose the backing note, `memory.related()` exposes explicit edges **only** for confirmed structural kinds (`eccezione_deroga`, `prerequisito_vincolo`, `biforcazione_caso`, `ambito_applicazione`, `sostituzione_versione`) between visible endpoints, replacing `anchor` and `cue` with destination source heading/excerpt and setting `note_id = None`.
   - Added `(mtime_ns, size)` cached `RoleReloader` in `SynapseClient` and `mcp_server.Server` with immutable `role_name`, forbidden `readonly -> admin` escalation, and fail-closed handling on missing/corrupt TOML; removed double `find`/`read` execution when `as_json=False`; added an in-process LRU `(path, size, mtime_ns) -> sha256` cache for `memory.related()` while keeping explicit `read --verifica` uncached.
 
-### Step 2 (`S2`) — `graph.py` RAM & I/O Cleanup (Policy `v4`)
+### Step 2 (`S2`) — `graph.py` RAM & I/O Cleanup (Policy `v4`) *(Implemented)*
 
-1. **Remove dead structures & integer-intern phrases (`graph.py`):**
-   - Delete dead `body_by_anchor` and redundant `body_phrases`; intern unique phrases to `int` IDs (`tuple[int, ...]` per passage) to reduce peak RAM from ~2.15 GiB to `< 200 MiB`.
-   - Skip heuristic phrase extraction and `df` counting for `snapshots` (`Backup/`, `history/`, `tmp/`), evaluating only `may_refer` for explicit citations.
-2. **Sequential per-source reads:**
-   - Open and slice each `_atlas/testi/d*.txt` once per `sid` (checking passage `checksum` in memory) instead of 85.7k file opens; use `check_source(..., verify=False)` unless `--verifica` is requested.
-3. **Policy versioning & equivalence verification — [R3]:**
-   - Excluding `snapshots` from `df` intentionally improves IDF and alters scores when `Backup/` folders exist. Bump `GRAPH_POLICY_VERSION` to `v4`, verify **100% exact edge parity** on a snapshot-free synthetic corpus, and separately test that adding `Backup/` copies no longer perturbs `df` or live edges.
+- [x] **Remove dead structures & integer-intern phrases (`graph.py`):**
+  - Deleted dead `body_by_anchor`, redundant `body_phrases`, and per-cue `sent_phrases` retention; switched passages to compact `__slots__` objects with lazy in-memory reference hashing (`ref_of`) and batched SQLite insertion.
+  - Integer-interned active anchors in lexicographical order (`0..K-1`, preserving exact `v3` tie-breaking without string comparisons) with an exact 2-hash `bytearray` Bloom + anonymous compressed temp spill above `2000` live passages so `df == 1` hapax and cue-unreachable filler phrases stay out of RAM.
+  - Skipped heuristic phrase extraction, `cues`, `df`/`head_df`, and `n_live` counting for `snapshots` (`Backup/`, `history/`, `tmp/`), evaluating only `may_refer` for explicit citations.
+- [x] **Sequential per-source reads & opt-in `--verifica` (`graph.py`, `cli.py`, `scripts/benchmark.py`):**
+  - Opened each `_atlas/testi/d*.txt` cache sequentially once per `sid` with in-memory `digest(raw) == checksum` verification (caching `may_refer` texts within a 16 MiB cap); defaulted `build_dependencies(..., verify=False)` and propagated `--verifica` / `--verify` from `update` and `graph --rebuild`.
+  - Added a stdlib `ctypes` (`GetProcessMemoryInfo`) `peak_rss_mib` fallback in `scripts/benchmark.py` for Windows. Measured on a 4 GiB Windows laptop: `100`-product `peak_rss_mib` `74.2 → 44.8 MiB` (`graph_seconds` `4.85 → 2.46 s`), `1000`-product `480.1 → 108.6 MiB` (`-77.4%`, `graph_seconds` `48.42 → 28.35 s`), and full `5000`-product (`65,000` passages, `200,000` edges, `268 MiB` DB) now runs end-to-end (`331.5 MiB` total process RSS, `graph_seconds = 151.7 s`, `gold_target_in_first_6 = 1.0`, `23.4 MiB` Python heap peak at `6,500` passages).
+- [x] **Policy versioning & equivalence verification — [R3]:**
+  - Bumped `GRAPH_POLICY_VERSION` to `'4'`; excluded snapshots from `n_live`, `df`/`head_df`, ambiguous `by_name` / `unique_titles` / wikilink `Resolver` collisions, and reverse `snapshot -> live` reference injection while preserving explicit forward citations from snapshots.
+  - Verified **100% exact edge parity** against Policy `v3` on snapshot-free corpora (`Corpus(100)` 4,000 edges + targeted tie-break/overlap/reference suite in `tests/test_v06_s2.py`, across both in-memory and Bloom-spill paths) and verified **100% live-edge invariance** when copying live files into `Backup/`.
 
 ### Step 3 (`S3`) — Section-Window FTS5, Expiring Alerts in `guides/`, & MCP `--toolset`
 

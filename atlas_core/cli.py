@@ -131,6 +131,8 @@ def parser():
             c.add_argument('--verify', '--verifica', action='store_true', help='Recompute the hash chain.')
         elif name == 'grafo':
             c.add_argument('--rebuild', action='store_true')
+            c.add_argument('--verifica', '--verify', action='store_true',
+                           help='With --rebuild: re-hash every source file on disk instead of trusting stat metadata.')
             c.add_argument('--output', type=Path, help='Export role-filtered visuals snapshot to DIR.')
         elif name == 'panorama':
             c.add_argument('voci', nargs='*', metavar='FACET [KEY [VALUE]]',
@@ -301,7 +303,7 @@ def update(source, index, profile=DEFAULT_PROFILE, snapshot_folders=None, **kwar
     if skip_graph:
         result['dependencies'] = {'skipped': True, 'reason': 'only tabular sources changed'}
     else:
-        result['dependencies'] = build_dependencies(index)
+        result['dependencies'] = build_dependencies(index, verify=bool(kwargs.get('verify', False)))
     memory.backup(index)
     readings.backup(index)  # coverage and the state of every quote follow the sources
     result['bridges'] = bridges.reconcile_bridges(index)
@@ -763,7 +765,7 @@ def query(a, index, role=None):
     if a.command == 'grafo':
         if a.rebuild:
             from .graph import build_dependencies
-            build_dependencies(index)
+            build_dependencies(index, verify=bool(getattr(a, 'verifica', False)))
             memory.backup(index)
         out_dir = a.output.resolve() if a.output is not None else None
         if out_dir is not None and (out_dir == index.resolve() or out_dir.is_relative_to(index.resolve())):

@@ -88,6 +88,34 @@ filesystem:
   calls when `as_json=False`; added an in-process LRU SHA-256 cache for
   `memory.related()` while keeping explicit `read --verifica` uncached.
 
+`v0.6.0` Step 2 (`S2`) — `graph.py` RAM & I/O cleanup and Policy `v4` (see [docs/DESIGN_V06.md](docs/DESIGN_V06.md)):
+
+- **Memory & I/O slimming (`atlas_core/graph.py`, `atlas_core/cli.py`):**
+  deleted dead `body_by_anchor` and redundant `body_phrases` / `sent_phrases`
+  retention; switched passages to compact `__slots__` objects with lazy
+  in-memory reference hashing; integer-interned active anchors in
+  lexicographical order (preserving exact `v3` tie-breaking) with an exact
+  Bloom-backed anonymous spill above `2000` live passages so `df == 1` hapax
+  and cue-unreachable filler phrases stay out of RAM; opened each
+  `_atlas/testi/d*.txt` cache sequentially once per `sid` with in-memory
+  checksum verification; defaulted `build_dependencies(..., verify=False)` and
+  propagated `--verifica` / `--verify` from `update` and `graph --rebuild`.
+- **Snapshot-invariant Policy `v4` (`R3`):** bumped `GRAPH_POLICY_VERSION` to
+  `'4'`; excluded snapshot folders from heuristic phrase extraction, `df` /
+  `head_df`, live `n_passages`, and ambiguous `by_name` / `unique_titles` /
+  wikilink collisions, and suppressed reverse `snapshot -> live` reference
+  injection while keeping explicit forward citations from snapshots. Adding
+  copies inside `Backup/` leaves every live edge invariant, while snapshot-free
+  corpora match Policy `v3` edge-for-edge (verified on `Corpus(100)` — 4,000
+  edges — and targeted tie-break tests).
+- **Scale benchmark & Windows RSS telemetry (`scripts/benchmark.py`):** added a
+  stdlib `ctypes` (`GetProcessMemoryInfo`) `peak_rss_mib` fallback on Windows.
+  On a 4 GiB Windows laptop, `1000`-product (`13,000` passages) peak RSS
+  dropped from `480.1 MiB` to `108.6 MiB` (`-77.4%`, `graph_seconds` `48.42 s`
+  → `28.35 s`), and the full `5000`-product (`65,000` passages, `200,000`
+  edges) scale tier now runs end-to-end (`331.5 MiB` total process RSS,
+  `graph_seconds = 151.7 s`, `gold_target_in_first_6 = 1.0`).
+
 ## 0.5.0 — 2026-11-26
 
 Complete multi-structure, multi-role, and offline-calibrated release implementing
