@@ -46,6 +46,48 @@ filesystem:
   to indexing project `AGENTS.md` files. `SynapseClient.call_tool('overview')`
   forwards every switch (`orphans`, `broken`, `to`, `from`, …).
 
+`v0.6.0` Step 1 (`S1.1`–`S1.5`) — Round 2 A/B backlog & engine fixes (see [docs/DESIGN_V06.md](docs/DESIGN_V06.md)):
+
+- **Snapshot demotion without FTS5 top-K regression (`S1.1` / R1):** added
+  `is_snapshot` to `sources` (`atlas.sqlite`) and `tables_catalog`
+  (`tables.sqlite`), plus `meta('has_snapshots')`, migrated in-place by
+  `update` without re-extracting sources (with safe read-only fallback on
+  unmigrated `v0.5` indexes). Ranked `view.find()` runs a two-phase live-first
+  query (`s.is_snapshot = 0`, backfilling `s.is_snapshot = 1` only when needed)
+  without sorting on `s.is_snapshot` inside FTS5 and without filtering snapshots
+  when `--scope` points into a snapshot folder; `tables.probe()` applies
+  matching live-first priority.
+- **Compact, paginated `table list` (`S1.2`):** grouped default text output by
+  `source_path` with row/column counts and primary keys, capped inferred
+  candidate joins to the top 12 unless `--full` / `--completo` is passed, and
+  added `--max-chars` (default `8000`), `--offset`, and `--scope` (`--ambito`)
+  across CLI, MCP `table_list`, and `SynapseClient.table_list()`.
+- **Byte-cursor guardrail on `read --offset` (`S1.3`):** clarified in MCP
+  `read.offset`, CLI `read`/`leggi --help`, and workspace `AGENTS.md` that
+  `--offset` is a UTF-8 byte cursor copied from `continua_offset` (not a line
+  number — use `path:LINE` for lines). Normal multi-line continuations snap to
+  line boundaries when possible, and `view.read()` emits a non-destructive
+  warning (`offset_warning` in JSON, `Note:` in text) when a manual
+  `--offset > 0` lands mid-line.
+- **Concise `overview <facet>` coverage & `census_scope_facet` index (`S1.4`):**
+  facet views now print concise count-only coverage statements by default (full
+  `NOT READ` / `Read with gaps` path lists behind `--full` / `--completo`), and
+  `atlas.sqlite` gains an idempotent covering index
+  `census_scope_facet ON census(sid, facet, key, value)`.
+- **Safe `explicit_links` (`R2`), `Role` hot-reload, single-pass `SynapseClient`,
+  and SHA-256 LRU cache (`S1.5`):** added `[exposure].explicit_links` (default
+  `"visible_only"` on `external` and `team`, `true` on `admin`). When `notes`
+  are hidden, `memory.related()` exposes explicit links only for confirmed
+  structural kinds (`eccezione_deroga`, `prerequisito_vincolo`,
+  `biforcazione_caso`, `ambito_applicazione`, `sostituzione_versione`) between
+  visible endpoints, replacing `anchor` and `cue` with destination source
+  heading/excerpt and setting `note_id = null`. Added `(mtime_ns, size)` cached
+  `Role` hot-reload (`RoleReloader`) in `SynapseClient` and `mcp_server.Server`
+  with immutable `role_name`, forbidden `readonly -> admin` escalation, and
+  fail-closed handling on missing/corrupt TOML; eliminated double `find`/`read`
+  calls when `as_json=False`; added an in-process LRU SHA-256 cache for
+  `memory.related()` while keeping explicit `read --verifica` uncached.
+
 ## 0.5.0 — 2026-11-26
 
 Complete multi-structure, multi-role, and offline-calibrated release implementing

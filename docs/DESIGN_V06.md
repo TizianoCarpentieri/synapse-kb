@@ -1,6 +1,6 @@
 # Synapse KB v0.6 Design Specification — Surgical Plan & `v0.7+` Reserve
 
-> **Status:** Draft / Planned (`0.6.0` not yet implemented). Grounded in `v0.5.0` + post-release commit `94db118`, field A/B findings ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)), and direct code audits of `atlas_core/`.
+> **Status:** In progress — **`Step 1 (S1)` implemented** (`S1.1`–`S1.5`, branch `feat/v06-s1`); **`S2`–`S5` remain planned / not yet implemented**. Grounded in `v0.5.0` + post-release commit `94db118`, field A/B findings ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)), and direct code audits of `atlas_core/`.
 
 ---
 
@@ -42,24 +42,22 @@ All items below were verified directly against `atlas_core/` (commit `0f56b8b`):
 
 ## 3. Surgical Implementation Plan for `v0.6.0` (`S1` – `S5`)
 
-### Step 1 (`S1`) — Round 2 A/B Backlog & Engine Bugfixes
+### Step 1 (`S1`) — Round 2 A/B Backlog & Engine Bugfixes *(Implemented)*
 
-1. **Snapshot demotion without FTS5 top-K regression (`index.py`, `view.py`, `tables.py`) — [R1]:**
-   - Add `is_snapshot INTEGER NOT NULL DEFAULT 0` to `sources` (and `tables_catalog`), plus `meta('has_snapshots')`.
-   - **Important (`view.py` inner-sort trap):** never put `s.is_snapshot ASC` into the inner FTS5 `ORDER BY` across a `JOIN sources` (sorting all matches caused ~80 s queries on 1.2M passages), and never apply it only in the outer query (where 64 `Backup/` hits would still saturate `LIMIT 64`).
-   - Instead, when `has_snapshots == '1'` and `scope` is not already inside a snapshot folder, run a **two-phase query**: first query live sources (`s.is_snapshot = 0`) preserving `ORDER BY bm25(...) LIMIT K`; only if live hits `< limit` (or `0` conjunctive live hits), fill remaining slots with `s.is_snapshot = 1`. Apply matching live-first priority in `tables.probe()`.
-2. **Compact, paginated `table list` (`tables.py`, `cli.py`, `mcp_server.py`):**
-   - Group default output by `source_path` with row/column counts and primary keys; cap inferred joins to top 12 unless `--full` / `--completo`; support `--max-chars` (default `8000`), `--offset`, and `--scope`.
-3. **Clear `read --offset` byte-cursor guardrail (`view.py`, `mcp_server.py`, `workspace.py`):**
-   - Clarify in MCP `read.offset` schema, CLI help, and `WORKSPACE_AGENTS` that `--offset` is a **byte offset** copied from `continua_offset` (not a line number; use `path:LINE` for lines).
-   - Emit a non-destructive warning when a manual `--offset > 0` lands mid-line rather than on a line boundary or continuation cut.
-4. **Concise `overview <facet>` coverage + `census` covering index (`overview.py`, `index.py`):**
-   - Keep default text coverage concise on facet views (full `NOT READ` / `Read with gaps` lists behind `--full`).
-   - Add `CREATE INDEX IF NOT EXISTS census_scope_facet ON census(sid, facet, key, value)`.
-5. **Safe `explicit_links` for `external` + Persistent Hot-Reload & SHA Cache (`roles.py`, `memory.py`, `client.py`, `mcp_server.py`) — [R2]:**
-   - Add `[exposure].explicit_links` (`"visible_only"` default even in `external`).
-   - **Security refinement (R2):** because `annotate --collega A --verso B` also writes into `manual_edges`, when `notes = False` expose an explicit edge **only** if `note.status == 'confirmed'` **and** `note.kind` is structural (`eccezione_deroga`, `prerequisito_vincolo`, `biforcazione_caso`, `ambito_applicazione`, `sostituzione_versione` — never `correzione_agente`, `appunto_condiviso`, or `precedente`), and **replace both `cue` and `anchor`** with source-derived destination heading/excerpt (never exposing `note.body` or `note.title`).
-   - In `SynapseClient` and `mcp_server.Server`, reload `Role` via an `(mtime_ns, size)` cache on `roles/<name>.toml` while keeping `role_name` fixed and forbidding any `readonly -> admin` escalation; remove double execution in `SynapseClient.search/read(as_json=False)`; add an in-process LRU `(path, size, mtime_ns) -> sha256` cache to avoid re-hashing large PDFs in `memory.related`.
+- [x] **S1.1 — Snapshot demotion without FTS5 top-K regression (`index.py`, `view.py`, `tables.py`, `cli.py`) — [R1]:**
+  - Added `is_snapshot INTEGER NOT NULL DEFAULT 0` to `sources` and `tables_catalog` (with in-place `v0.5` migration and safe read-only fallback on unmigrated `v0.5` indexes), plus `meta('has_snapshots')` and `sync_snapshot_flags()`.
+  - Implemented two-phase live-first ranked `view.find()` (`s.is_snapshot = 0` first, backfilling `s.is_snapshot = 1` only if live headings `< limit` or `0` live conjunctive hits, never `ORDER BY s.is_snapshot` inside FTS5, and preserving full snapshot search when `scope` points into a snapshot folder; `all_matches=True` stays unranked exhaustive pagination). Applied matching live-first priority in `tables.probe()`.
+- [x] **S1.2 — Compact, paginated `table list` (`tables.py`, `cli.py`, `mcp_server.py`, `client.py`):**
+  - Grouped default text output by `source_path` with row/column counts and primary keys; capped inferred joins to top 12 unless `--full` / `--completo`; supported `--max-chars` (default `8000`), `--offset`, and `--scope` (`--ambito`) across CLI, MCP `table_list`, and `SynapseClient.table_list()`.
+- [x] **S1.3 — Clear `read --offset` byte-cursor guardrail (`view.py`, `mcp_server.py`, `cli.py`, `workspace.py`):**
+  - Clarified in MCP `read.offset`, CLI `read`/`leggi --help`, and `WORKSPACE_AGENTS` that `--offset` is a UTF-8 byte cursor copied from `continua_offset` (not a line number; use `path:LINE` for lines).
+  - Snapped normal multi-line continuations to line boundaries when possible, and emitted a non-destructive warning (`offset_warning` in JSON, `Note:` in text) when a manual `--offset > 0` lands mid-line.
+- [x] **S1.4 — Concise `overview <facet>` coverage + `census` covering index (`overview.py`, `index.py`):**
+  - Made default coverage concise on `overview <facet>` views (full `NOT READ` / `Read with gaps` lists behind `--full` / `--completo`).
+  - Added idempotent `CREATE INDEX IF NOT EXISTS census_scope_facet ON census(sid, facet, key, value)`.
+- [x] **S1.5 — Safe `explicit_links` for `external` + Persistent Hot-Reload & SHA Cache (`roles.py`, `memory.py`, `client.py`, `mcp_server.py`, `common.py`, `view.py`) — [R2]:**
+  - Added `[exposure].explicit_links` (`"visible_only"` default in `external` and `team`, `true` in `admin`). When `notes` do not expose the backing note, `memory.related()` exposes explicit edges **only** for confirmed structural kinds (`eccezione_deroga`, `prerequisito_vincolo`, `biforcazione_caso`, `ambito_applicazione`, `sostituzione_versione`) between visible endpoints, replacing `anchor` and `cue` with destination source heading/excerpt and setting `note_id = None`.
+  - Added `(mtime_ns, size)` cached `RoleReloader` in `SynapseClient` and `mcp_server.Server` with immutable `role_name`, forbidden `readonly -> admin` escalation, and fail-closed handling on missing/corrupt TOML; removed double `find`/`read` execution when `as_json=False`; added an in-process LRU `(path, size, mtime_ns) -> sha256` cache for `memory.related()` while keeping explicit `read --verifica` uncached.
 
 ### Step 2 (`S2`) — `graph.py` RAM & I/O Cleanup (Policy `v4`)
 
