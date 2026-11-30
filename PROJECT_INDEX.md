@@ -18,7 +18,8 @@ Quick map of the `synapse-kb` repository (`v0.5.0` + post-release A/B optimizati
 | --- | --- |
 | [docs/OVERVIEW.md](docs/OVERVIEW.md) | High-level conceptual model: sources, passages, lenses, readings, insights, precedents, and verifiable counts. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Engine layout, SQLite schemas (`atlas.sqlite`, `tables.sqlite`), WAL concurrency, and module boundaries. |
-| [docs/DESIGN_V05.md](docs/DESIGN_V05.md) | v0.5 specification: streaming tabular engine, consultation roles, lexical bridges, redacted telemetry, and calibration. |
+| [docs/DESIGN_V05.md](docs/DESIGN_V05.md) | Implemented v0.5 specification: streaming tabular engine, consultation roles, lexical bridges, redacted telemetry, and calibration. |
+| [docs/DESIGN_V06.md](docs/DESIGN_V06.md) | **Draft / Planned** v0.6 surgical spec (`S1–S5`), verified code findings (`D1–D13`), anti-scope-creep boundaries, and evidence-gated `v0.7+` reserve. |
 | [docs/CLI.md](docs/CLI.md) · [docs/CONTRACT.md](docs/CONTRACT.md) | Complete CLI / Italian-English alias reference, MCP tool list, and output/compatibility contracts. |
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) · [docs/FORMATS.md](docs/FORMATS.md) | Step-by-step workspace onboarding and supported file extractors (stdlib + optional `pypdf` / `xlrd`). |
 | [docs/EVOLUTION.md](docs/EVOLUTION.md) · [docs/ROADMAP.md](docs/ROADMAP.md) | Architectural evolution, invariants, and planned reliability/adoption milestones. |

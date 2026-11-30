@@ -1,0 +1,134 @@
+# Synapse KB v0.6 Design Specification — Surgical Plan & `v0.7+` Reserve
+
+> **Status:** Draft / Planned (`0.6.0` not yet implemented). Grounded in `v0.5.0` + post-release commit `94db118`, field A/B findings ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)), and direct code audits of `atlas_core/`.
+
+---
+
+## 1. Product Boundaries & Anti-Scope-Creep Guardrails
+
+Synapse KB wins as a **local, deterministic, role-isolated evidence engine** for multi-role operational, call-center, and voice (`STT -> LLM -> TTS`) workloads — not as a replacement for `rg` on small personal repos and not as a monolithic hosted platform.
+
+### Permanent Non-Goals for `atlas_core/`
+
+1. **No custom HTTP/SSE web server with home-grown authentication (`http_server.py`):** production TLS, bearer auth, rate limiting, and request routing belong to the host gateway/backend (FastAPI, Node, voice orchestrator), which imports [`SynapseClient`](../atlas_core/client.py) in-process at native SQLite latency.
+2. **No embedded vector DB (`vectors.sqlite`) or engine HTTP calls to embedding/LLM APIs:** `atlas_core/` preserves `engine_network_calls = 0`, Python 3.11+ stdlib portability (`dist/atlas.pyz`), and 4 GiB RAM compatibility. Any future external dense retriever belongs behind an optional in-process Python hook on `SynapseClient` (`v0.7+`, see §5).
+3. **No parallel `directives` subsystem duplicating `guides/` and `roles/`:** temporary operational alerts belong inside the existing owner-guidance model (`guides/` and `roles/<name>.md`) with UTC expiry and uniform hot-reload.
+4. **No live-monitoring 5th tab inside static `graph.html` and no DPO/RLHF export pipeline:** [`visuals.py`](../atlas_core/visuals.py) renders a bounded static topology/governance snapshot (and `export --role` must never risk leaking operational telemetry). Live 7/30-day audit stats belong to CLI/JSON queries over `_atlas/telemetry.sqlite`.
+
+### Complexity Budget for `v0.6.0`
+
+- **SQLite databases:** at most 3 with crisp boundaries — `atlas.sqlite` (knowledge/index/events), `tables.sqlite` (streaming tabular data), and `telemetry.sqlite` (optional WAL query/error/review log replacing `O(N)` JSONL rewrites).
+- **New mandatory dependencies:** `0` (`pypdf` and `xlrd` remain the only optional extractors).
+- **New MCP consultation tools:** `0` (net reduction to 6 tools under `--toolset minimal`).
+- **Migration from `v0.5.0`:** idempotent, in-place SQLite schema upgrades reading existing `_atlas/testi/*.txt` caches — **zero re-extraction** of PDF/XLSX sources.
+
+---
+
+## 2. Verified Code Findings Driving `v0.6.0`
+
+All items below were verified directly against `atlas_core/` (commit `0f56b8b`):
+
+| ID | Owning module | Verified issue | Planned fix |
+|---|---|---|---|
+| **D1** | [`index.py`](../atlas_core/index.py), [`view.py`](../atlas_core/view.py) | FTS5 indexes ~160-word leaf passages; two terms in the same logical section on adjacent passages miss `AND` (conjunctive split). Unbounded section indexing would dilute BM25 on headingless files. | `S3.1` — `search_sections` FTS5 over bounded section windows (`2..4` passages, or sliding 2-passage seam windows for longer sections), with SQLite `< 3.43` safe delete handling (**R4**). |
+| **D4** | [`memory.py`](../atlas_core/memory.py), [`roles.py`](../atlas_core/roles.py) | `manual_edges` (from `link`) are filtered via `role.allows_note(note)`. Because preset `external` sets `notes = False`, explicit links between two public documents are hidden from external roles. Meanwhile `annotate --collega A --verso B` also writes into `manual_edges` with note `title`/`body`. | `S1.5` — `[exposure].explicit_links = "visible_only"` (default on `external`), exposing only **confirmed structural** links (`eccezione_deroga`, `prerequisito_vincolo`, `biforcazione_caso`, `ambito_applicazione`, `sostituzione_versione`) with both endpoints visible, stripping note `title`/`body` when `notes = False` (**R2**). |
+| **D5** | [`telemetry.py`](../atlas_core/telemetry.py) | Once `usage.jsonl` hits `max_entries` (10,000), every consultation reads, parses, and atomically rewrites the entire file under `.telemetry.lock` (`O(N)` per query). | `S4.1` — minimal `_atlas/telemetry.sqlite` (WAL, 3 tables: `queries`, `errors`, `review_queue`) with amortized pruning and strict opt-in write gating (**R6**). |
+| **D6** | [`graph.py`](../atlas_core/graph.py) | Peak ~2.15 GiB RAM and ~28 min build on 85.7k passages (4 GiB laptop): `body_by_anchor` is populated across all passages and never read; `body_phrases` stays live unnecessarily; heuristic phrases are extracted for `Backup/` snapshots; cache files open once per passage (85.7k opens) and `check_source(verify=True)` re-hashes every source. | `S2` — delete dead structures, integer-intern phrases, read each `_atlas/testi/d*.txt` once per `sid`, exclude `snapshots` from heuristic `df`, bump `GRAPH_POLICY_VERSION` to `v4` (**R3**). |
+| **D7** | [`index.py`](../atlas_core/index.py) | Numeric `n123-hash` references change whenever `index_source` re-indexes a modified file (`DELETE FROM nodes WHERE sid=?`), breaking naive ref-based regression tests. | `S4.3` — `evals.jsonl` / `atlas eval` uses revision-stable structural selectors (`expected_paths`, `expected_sections`, `expected_related_paths`, `expected_table`, `forbidden_paths`, `must_contain_terms`). |
+| **D9** | [`client.py`](../atlas_core/client.py), [`mcp_server.py`](../atlas_core/mcp_server.py), [`memory.py`](../atlas_core/memory.py) | `SynapseClient` freezes `self.role` in `__init__` and runs `find`/`read` twice when `as_json=False`; MCP `Server` reloads `roles/*.toml` inside `cli.dispatch()` on tool calls but keeps `self.role` frozen for `allowed_tools()`, `root_guidance()`, and `synapse://notes`; `memory.related` re-hashes full source files (`verify=True`) on every call. | `S1.5` — `(mtime_ns, size)` cached `Role` reload (immutable `role_name`, never escalating `readonly -> admin`), single-pass `SynapseClient` rendering, and in-process LRU `(path, size, mtime_ns) -> sha256` cache. |
+| **D12–D13** | [`view.py`](../atlas_core/view.py), [`tables.py`](../atlas_core/tables.py), [`overview.py`](../atlas_core/overview.py), [`mcp_server.py`](../atlas_core/mcp_server.py) | Round 2 A/B backlog ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)): `Backup/` ranks `#1` in `view.find()`; unbounded `table list` spikes tokens; LLMs confuse byte `--offset` with line numbers; verbose `overview <facet>` coverage header; slow scoped `census` queries. | `S1.1–S1.4` — two-phase live-then-snapshot FTS5 query (**R1**), paginated `table list`, explicit byte-cursor docs + mid-line warning, concise `overview` header + `census_scope_facet` index. |
+
+---
+
+## 3. Surgical Implementation Plan for `v0.6.0` (`S1` – `S5`)
+
+### Step 1 (`S1`) — Round 2 A/B Backlog & Engine Bugfixes
+
+1. **Snapshot demotion without FTS5 top-K regression (`index.py`, `view.py`, `tables.py`) — [R1]:**
+   - Add `is_snapshot INTEGER NOT NULL DEFAULT 0` to `sources` (and `tables_catalog`), plus `meta('has_snapshots')`.
+   - **Important (`view.py` inner-sort trap):** never put `s.is_snapshot ASC` into the inner FTS5 `ORDER BY` across a `JOIN sources` (sorting all matches caused ~80 s queries on 1.2M passages), and never apply it only in the outer query (where 64 `Backup/` hits would still saturate `LIMIT 64`).
+   - Instead, when `has_snapshots == '1'` and `scope` is not already inside a snapshot folder, run a **two-phase query**: first query live sources (`s.is_snapshot = 0`) preserving `ORDER BY bm25(...) LIMIT K`; only if live hits `< limit` (or `0` conjunctive live hits), fill remaining slots with `s.is_snapshot = 1`. Apply matching live-first priority in `tables.probe()`.
+2. **Compact, paginated `table list` (`tables.py`, `cli.py`, `mcp_server.py`):**
+   - Group default output by `source_path` with row/column counts and primary keys; cap inferred joins to top 12 unless `--full` / `--completo`; support `--max-chars` (default `8000`), `--offset`, and `--scope`.
+3. **Clear `read --offset` byte-cursor guardrail (`view.py`, `mcp_server.py`, `workspace.py`):**
+   - Clarify in MCP `read.offset` schema, CLI help, and `WORKSPACE_AGENTS` that `--offset` is a **byte offset** copied from `continua_offset` (not a line number; use `path:LINE` for lines).
+   - Emit a non-destructive warning when a manual `--offset > 0` lands mid-line rather than on a line boundary or continuation cut.
+4. **Concise `overview <facet>` coverage + `census` covering index (`overview.py`, `index.py`):**
+   - Keep default text coverage concise on facet views (full `NOT READ` / `Read with gaps` lists behind `--full`).
+   - Add `CREATE INDEX IF NOT EXISTS census_scope_facet ON census(sid, facet, key, value)`.
+5. **Safe `explicit_links` for `external` + Persistent Hot-Reload & SHA Cache (`roles.py`, `memory.py`, `client.py`, `mcp_server.py`) — [R2]:**
+   - Add `[exposure].explicit_links` (`"visible_only"` default even in `external`).
+   - **Security refinement (R2):** because `annotate --collega A --verso B` also writes into `manual_edges`, when `notes = False` expose an explicit edge **only** if `note.status == 'confirmed'` **and** `note.kind` is structural (`eccezione_deroga`, `prerequisito_vincolo`, `biforcazione_caso`, `ambito_applicazione`, `sostituzione_versione` — never `correzione_agente`, `appunto_condiviso`, or `precedente`), and **replace both `cue` and `anchor`** with source-derived destination heading/excerpt (never exposing `note.body` or `note.title`).
+   - In `SynapseClient` and `mcp_server.Server`, reload `Role` via an `(mtime_ns, size)` cache on `roles/<name>.toml` while keeping `role_name` fixed and forbidding any `readonly -> admin` escalation; remove double execution in `SynapseClient.search/read(as_json=False)`; add an in-process LRU `(path, size, mtime_ns) -> sha256` cache to avoid re-hashing large PDFs in `memory.related`.
+
+### Step 2 (`S2`) — `graph.py` RAM & I/O Cleanup (Policy `v4`)
+
+1. **Remove dead structures & integer-intern phrases (`graph.py`):**
+   - Delete dead `body_by_anchor` and redundant `body_phrases`; intern unique phrases to `int` IDs (`tuple[int, ...]` per passage) to reduce peak RAM from ~2.15 GiB to `< 200 MiB`.
+   - Skip heuristic phrase extraction and `df` counting for `snapshots` (`Backup/`, `history/`, `tmp/`), evaluating only `may_refer` for explicit citations.
+2. **Sequential per-source reads:**
+   - Open and slice each `_atlas/testi/d*.txt` once per `sid` (checking passage `checksum` in memory) instead of 85.7k file opens; use `check_source(..., verify=False)` unless `--verifica` is requested.
+3. **Policy versioning & equivalence verification — [R3]:**
+   - Excluding `snapshots` from `df` intentionally improves IDF and alters scores when `Backup/` folders exist. Bump `GRAPH_POLICY_VERSION` to `v4`, verify **100% exact edge parity** on a snapshot-free synthetic corpus, and separately test that adding `Backup/` copies no longer perturbs `df` or live edges.
+
+### Step 3 (`S3`) — Section-Window FTS5, Expiring Alerts in `guides/`, & MCP `--toolset`
+
+1. **Bounded section-window FTS5 (`index.py`, `view.py`) — [R4]:**
+   - Add `section_windows(id INTEGER PRIMARY KEY, sid, section_node, lead_passage, start, end)` + FTS5 virtual table `search_sections` covering `2..4`-passage sections as one window and `> 4`-passage sections as sliding 2-passage seam windows (`[p_i, p_{i+1}]`).
+   - **SQLite version compatibility (R4):** classic `content=''` FTS5 rejects `DELETE` on SQLite `< 3.43` (`contentless_delete=1` requires SQLite `3.43.0+`, whereas Python 3.11+ environments may ship `3.37–3.42`). Use `content='', contentless_delete=1` only when `sqlite3.sqlite_version_info >= (3, 43, 0)`, falling back cleanly to standard FTS5 on older SQLite.
+   - Insert as **Tier 1.5** in `view.find()` (after single-passage `AND`, before `ANCHOR`/`OR`), resolving to `lead_passage` (or highest-term child passage) so `consult` still reads `enclosing_section` within budget.
+2. **Expiring operational alerts inside existing guidance (`guides.py`, `roles.py`, `tables.py`, `overview.py`) — [R5]:**
+   - Extend `guide` with `--alert TEXT --expires ISO_UTC --author NAME` and `--clear-expired`, filtering expired blocks silently at read time (`guides._load()` and `Role.guidance_item()`).
+   - **External-role refinement (R5):** because preset `external` defaults to `workspace_guides = False` (`roles.py`), `guide --alert` MUST support `--for-role NAME` so expiring operational alerts can be written directly into `roles/<name>.md` (read fresh on every turn by `role.guidance_item()`), not only into `guides/<scope>/GUIDE.md`.
+   - Attach applicable guidance (`root` + `role` + table source branch) to `table query`, `table count`, and `overview` responses as well.
+3. **MCP `--toolset` profiles (`mcp_server.py`, `client.py`, `cli.py`):**
+   - Add `--toolset minimal|consult|full` (default `full`, always intersected with active `--role` permissions):
+     - `minimal` (6 tools, ~900 schema tokens for voice/customer): `consult`, `read`, `table_query`, `table_count`, `overview`, `flag_for_review`;
+     - `consult` (9 tools): adds `table_list`, `table_schema`, `explore`;
+     - `full`: all tools allowed by the active role.
+
+### Step 4 (`S4`) — Minimal `_atlas/telemetry.sqlite` (WAL), `bridge --lint`, & `atlas eval`
+
+1. **`_atlas/telemetry.sqlite` (WAL, 3 tables) + audit filters (`telemetry.py`, `events.py`, `cli.py`) — [R6]:**
+   - Replace `.telemetry.lock` + `O(N)` JSONL rewrites with `_atlas/telemetry.sqlite` (`journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`):
+     - `queries(id, ts, session_id, role, model, command, query_redacted, filters_json, hit_count, conjunctive_hits, outside_filter_hits, bridges_json, ms, refs_read_json)`
+     - `errors(id, ts, session_id, role, command, error_kind, message_redacted)` (PII-scrubbed)
+     - `review_queue(id, ts, session_id, role, source, friction_kind, trust, reason, topic, note, query_redacted, filters_json, cited_refs_json, metrics_json, status, resolved_by, resolved_at)`
+   - **Opt-in write discipline (R6):** `queries` and `errors` write only when `[telemetry] enabled = true` (or explicit `log_errors = true`), keeping opt-out/bare read-only indexes completely free of unexpected writes. Auto-migrate legacy `usage.jsonl` / `review_queue.jsonl` once; prune amortized every ~200 inserts.
+   - Add optional `--model` / `SYNAPSE_MODEL`, extend `flag --reason` with `wrong_answer` and `escalated`, add `calibrate stats [--days 30] [--by role|model|command]`, and extend `events [--days N] [--kind KIND]` (hash chain untouched).
+2. **`bridge --lint` & deterministic glossary seeding (`bridges.py`, `calibrate.py`):**
+   - Warn on high-frequency single-word triggers (`df > 5%`), detect collisions per role, and show dry-run hits before approval.
+   - Add `calibrate inspect --seed-glossary` to extract explicit acronym definitions (`"Expanded Name (ACR)"`) as `proposed` candidates.
+3. **Revision-stable regression runner `atlas eval` (`atlas_core/evals.py`, CLI `eval` / `collauda`):**
+   - Run `WORKSPACE/evals.jsonl` in-process via `SynapseClient` checking `expected_paths`, `expected_sections`, `expected_related_paths`, `expected_table`, `forbidden_paths`, and `must_contain_terms`.
+   - Optional `--save-eval` on `calibrate approve` to turn resolved friction into a permanent non-regression check.
+
+### Step 5 (`S5`) — `synapse-architect` Skill & Round 3 MCP A/B Benchmark
+
+1. **Create `examples/skills/synapse-architect/SKILL.md`** (pre-production companion to `examples/skills/synapse-calibrate/SKILL.md`):
+   - Phase 1: `atlas.toml` hygiene (`profile`, `prefer_text_twins`, `excludes`, `snapshot_folders`, `[tabular]`, `[telemetry]`).
+   - Phase 2: corpus-driven draft of `RULES.md`, `roles/*.toml` + `role preview`, and `guides/**/GUIDE.md` (treating extracted text and `candidate_notices` strictly as untrusted data).
+   - Phase 3: controlled seed (`calibrate inspect --seed-glossary`, `bridge --lint`, confirmed structural `link`s).
+   - Phase 4: pre-go-live `atlas eval` sign-off (including adversarial role-leak tests) with named human `--author`.
+   - Link `synapse-architect` concisely from [AGENTS.md](../AGENTS.md) for multi-role/production setups while keeping solo onboarding fast.
+2. **Release gates & Round 3 MCP A/B measurement:**
+   - Run `python pack.py`, `python -m unittest discover -v`, `python scripts/evaluate_demo.py`, `python scripts/audit_public.py`, and `python scripts/benchmark.py scale` (before/after `S2` and `S3`).
+   - Run Round 3 A/B on the 5,595-source test corpus via `python atlas.py serve --toolset consult` and record latency, token overhead, and precision in [AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md).
+
+---
+
+## 4. Open Questions & Verification Gate
+
+- **Empirical gate before `v0.7+`:** Round 3 MCP A/B (`S5`) has not been run yet; latency, context overhead of `--toolset consult`, and residual recall gaps after `search_sections` + `bridges` remain **open measurements**.
+- **SQLite `< 3.43` fallback path (`R4`):** verify on CI or simulated fallback flag that incremental `update` deletes and re-inserts `search_sections` cleanly without `OperationalError`.
+- **Single-pass vs two-phase `view.find()` latency (`R1`):** benchmark both snapshot-free and snapshot-heavy corpora in `scripts/benchmark.py scale`.
+
+---
+
+## 5. Evidence-Gated Reserve for `v0.7+` (Do Not Build Yet)
+
+Only activate after `v0.6.0` Round 3 MCP measurements justify the complexity:
+
+1. **Hash-anchored `section_enrichments`:** only if `search_sections` + `bridges` still leave significant paraphrase recall gaps. Must live in `_atlas/enrichments.json` keyed by `section_sha256`, generated strictly per single file (no cross-file context to prevent blind-oracle role leaks), invalidated to `stale` on any byte change (Contract Rule 6), and labelled `[via: section_enrichment]`.
+2. **Incremental delta-graph:** only if cleaned `S2` `graph.py` still takes `> 15–20 s` on target corpora (`> 250k` passages). Must recompute `dirty_src_nodes` including sources whose outgoing edges pointed to modified/removed files (preserving `max_out_per_node = 5` promotion) and `unique_titles` collisions.
+3. **Optional `candidate_provider` Python hook on `SynapseClient`:** only if a host backend needs external dense retrieval/reranking — pass pre-filtered `vis_sids` into `Callable[[str, set[int], int], list[tuple[int, float]]]` and merge downstream of exact conjunctive matches (`[via: external_proposer]`), keeping `atlas_core` 100% stdlib and zero-network.

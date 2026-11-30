@@ -1,11 +1,12 @@
 # Roadmap
 
-## Before the first public alpha
+## Current focus (`v0.6.0` — Planned)
 
-- Confirm code ownership and the prepared MIT license.
-- Review the public diff, accurate project description and Git author identity.
-- Create the first commit and push; run the configured cross-platform CI.
-- Publish the tested portable artifact and checksum as an explicit release.
+The next release is a **surgical `v0.6.0`** focused on closing Round 2 field A/B friction ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)) and verified engine defects while keeping `atlas_core/` 100% stdlib and zero-network. See [DESIGN_V06.md](DESIGN_V06.md) for the complete 5-step plan (`S1–S5`), non-goals, and the evidence-gated `v0.7+` reserve.
+
+## Completed public release (`v0.5.0`)
+
+- MIT license confirmed, public diff audited, cross-platform CI configured, portable `dist/atlas.pyz` built, and `v0.5.0` shipped (see [DESIGN_V05.md](DESIGN_V05.md) and [CHANGELOG.md](../CHANGELOG.md)).
 
 ## Next reliability work
 

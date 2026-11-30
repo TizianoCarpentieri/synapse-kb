@@ -1,6 +1,6 @@
 # Synapse KB — agent entry point
 
-For repository navigation see [PROJECT_INDEX.md](PROJECT_INDEX.md). For the latest field A/B benchmark findings and next engineering priorities see [AB_BENCHMARK_NOTES.md](AB_BENCHMARK_NOTES.md).
+For repository navigation see [PROJECT_INDEX.md](PROJECT_INDEX.md). For the latest field A/B benchmark findings see [AB_BENCHMARK_NOTES.md](AB_BENCHMARK_NOTES.md); for the planned surgical `v0.6.0` spec and verified code findings see [docs/DESIGN_V06.md](docs/DESIGN_V06.md).
 
 This repository is a local tool that lets an agent consult a folder of documents
 and large tables with verifiable evidence: source paths, hashes, streaming SQL
@@ -137,3 +137,16 @@ After relevant code changes run `python pack.py`, `python -m unittest discover -
 `python scripts/evaluate_demo.py`, and `python scripts/audit_public.py`. Run
 `python scripts/benchmark.py scale` before and after changes to indexing, graph
 or memory cost. Do not spawn sub-agents unless the user asks.
+
+### Working rules learned from audits
+
+- **Core scope boundary.** When designing or adding features to `atlas_core/`, keep `engine_network_calls = 0` and Python 3.11+ stdlib portability: do not add custom HTTP auth servers, embedded vector DBs, directive subsystems duplicating `guides/`, or live telemetry views inside static `graph.html` (host backends import `SynapseClient` in-process; see `docs/DESIGN_V06.md`). Check with `python pack.py` and `python -m unittest discover -v`.
+- **FTS5 & SQLite compatibility.** When changing `view.find()` or adding FTS5 tables in `index.py`, never sort all FTS matches across `JOIN sources` inside the inner query (known ~80 s regression on 1.2M passages — use two-phase live-then-snapshot filtering instead), and guard `contentless_delete=1` on `sqlite3.sqlite_version_info >= (3, 43, 0)`. Check with unit tests and `python scripts/benchmark.py scale`.
+- **Role isolation on derived layers.** When exposing links, alerts, or exports under `readonly` roles, account for preset `external` setting `notes = False` and `workspace_guides = False` (`roles.py`): never leak note titles/bodies through `manual_edges`, route external alerts through `roles/<name>.md`, and never include admin telemetry in `export --role`. Check with `python -m unittest tests/test_phase2.py`.
+- **Public repo hygiene.** When adding design docs or notes, place them under `docs/` (never the repo root, which is allowlisted in `scripts/audit_public.py`) and use relative links only. Check with `python scripts/audit_public.py`.
+
+### Keeping this repository current
+
+Before changing this repository, read [PROJECT_INDEX.md](PROJECT_INDEX.md) and the owning sources for the area you touch.
+
+Before closing substantive work, update affected docs and keep open measurements or unstarted plans clearly marked as open/planned. When a verified mistake, correction, or discovery changes how future work should be done, record the detail in its owning source (e.g. `docs/DESIGN_V06.md`, `AB_BENCHMARK_NOTES.md`, or `docs/EVOLUTION.md`) and add or update a short rule above stating when it applies, what to do, and how to check it. Replace superseded rules in place so this file stays lean, and update [PROJECT_INDEX.md](PROJECT_INDEX.md) whenever a source moves or changes role.
