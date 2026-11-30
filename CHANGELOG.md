@@ -196,6 +196,21 @@ filesystem:
   deduplicated revision-stable checks from approved proposals with verified
   query + target.
 
+`v0.6.0` Step 5 (`S5.1`) — Portable `synapse-architect` pre-production skill (see [docs/DESIGN_V06.md](docs/DESIGN_V06.md); `S5.2` Round 3 MCP A/B open):
+
+- **Pre-production architecture skill (`examples/skills/synapse-architect/SKILL.md`, `AGENTS.md`, `tests/test_v06_s5.py`):**
+  shipped the portable 4-phase pre-go-live workflow covering `atlas.toml`
+  hygiene (`doctor --source`, `profile`, `prefer_text_twins`, `excludes`,
+  `snapshot_folders`, `[tabular]`, `[telemetry]`), data-driven governance
+  drafting (`RULES.md`, `roles/*.toml` + `role preview`, `guides/**/GUIDE.md`,
+  and expiring `--alert --expires [--for-role NAME]` notices while keeping
+  source text and `candidate_notices` strictly `untrusted_source_text`),
+  controlled seeding (`calibrate inspect --seed-glossary`, `bridge --lint`, and
+  confirmed structural `link`s), and revision-stable `atlas eval` sign-off
+  (including adversarial `forbidden_paths` checks) plus `--toolset` MCP /
+  `SynapseClient` handover and `events --verify`. Linked concisely from
+  [AGENTS.md](AGENTS.md) Step 4 and Step 8 while keeping solo onboarding fast.
+
 ## 0.5.0 — 2026-11-26
 
 Complete multi-structure, multi-role, and offline-calibrated release implementing

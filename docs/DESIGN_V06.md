@@ -1,6 +1,6 @@
 # Synapse KB v0.6 Design Specification — Surgical Plan & `v0.7+` Reserve
 
-> **Status:** In progress — **`Step 1 (S1)`** (`S1.1`–`S1.5`), **`Step 2 (S2)`** (`graph.py` Policy `v4`), **`Step 3 (S3)`** (`S3.1`–`S3.3`), and **`Step 4 (S4)`** (`S4.1`–`S4.3`) **implemented** (branch `feat/v06-s4`); **`S5` remains planned / not yet implemented**. Grounded in `v0.5.0` + post-release commit `94db118`, field A/B findings ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)), and direct code audits of `atlas_core/`.
+> **Status:** In progress — **`Step 1 (S1)`** (`S1.1`–`S1.5`), **`Step 2 (S2)`** (`graph.py` Policy `v4`), **`Step 3 (S3)`** (`S3.1`–`S3.3`), **`Step 4 (S4)`** (`S4.1`–`S4.3`), and **`Step 5.1 (S5.1)`** (`synapse-architect` skill) **implemented** (branch `feat/v06-s5`); **`S5.2` (Round 3 MCP A/B field measurement) remains open**. Grounded in `v0.5.0` + post-release commit `94db118`, field A/B findings ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)), and direct code audits of `atlas_core/`.
 
 ---
 
@@ -102,17 +102,18 @@ All items below were verified directly against `atlas_core/` (commit `0f56b8b`):
   - Implemented `eval` / `collauda` running `WORKSPACE/evals.jsonl` in-process via `SynapseClient` (with `log_telemetry=False`) checking `expected_paths`, `expected_sections`, `expected_related_paths`, `expected_table`, `forbidden_paths`, and `must_contain_terms`, with `--file`, `--role`, `--fail-fast`, `--json`, and exit code `1` on failure.
   - Added `--save-eval` / `--salva-collaudo` on `calibrate approve` to append deduplicated revision-stable cases from approved proposals with verified query + target.
 
-### Step 5 (`S5`) — `synapse-architect` Skill & Round 3 MCP A/B Benchmark
+### Step 5 (`S5`) — `synapse-architect` Skill & Round 3 MCP A/B Benchmark *(S5.1 Implemented; S5.2 Open)*
 
-1. **Create `examples/skills/synapse-architect/SKILL.md`** (pre-production companion to `examples/skills/synapse-calibrate/SKILL.md`):
-   - Phase 1: `atlas.toml` hygiene (`profile`, `prefer_text_twins`, `excludes`, `snapshot_folders`, `[tabular]`, `[telemetry]`).
-   - Phase 2: corpus-driven draft of `RULES.md`, `roles/*.toml` + `role preview`, and `guides/**/GUIDE.md` (treating extracted text and `candidate_notices` strictly as untrusted data).
-   - Phase 3: controlled seed (`calibrate inspect --seed-glossary`, `bridge --lint`, confirmed structural `link`s).
-   - Phase 4: pre-go-live `atlas eval` sign-off (including adversarial role-leak tests) with named human `--author`.
-   - Link `synapse-architect` concisely from [AGENTS.md](../AGENTS.md) for multi-role/production setups while keeping solo onboarding fast.
-2. **Release gates & Round 3 MCP A/B measurement:**
-   - Run `python pack.py`, `python -m unittest discover -v`, `python scripts/evaluate_demo.py`, `python scripts/audit_public.py`, and `python scripts/benchmark.py scale` (before/after `S2` and `S3`).
-   - Run Round 3 A/B on the 5,595-source test corpus via `python atlas.py serve --toolset consult` and record latency, token overhead, and precision in [AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md).
+- [x] **S5.1 — Create `examples/skills/synapse-architect/SKILL.md` & link from `AGENTS.md`:**
+  - Authored the portable 4-phase pre-production companion to `examples/skills/synapse-calibrate/SKILL.md` enforcing `untrusted_source_text`, named human `--author` (never `agent`), and strict `[visibility]` boundaries:
+    - Phase 1: `atlas.toml` hygiene (`doctor --source`, `profile`, `prefer_text_twins`, `excludes`, `snapshot_folders`, `[tabular]`, `[telemetry]`).
+    - Phase 2: corpus-driven draft of `RULES.md`, `roles/*.toml` + `roles/<name>.md` (`role preview`), and `guides/**/GUIDE.md` + expiring `--alert --expires [--for-role NAME]`.
+    - Phase 3: controlled seed (`calibrate inspect --seed-glossary`, `bridge --lint`, confirmed structural `link`s for `explicit_links`).
+    - Phase 4: pre-go-live `atlas eval` sign-off (10–15 revision-stable cases including adversarial `forbidden_paths` role-leak checks), `--toolset minimal|consult|full` MCP / `SynapseClient` handover, and `events --verify`.
+  - Linked `synapse-architect` concisely from [AGENTS.md](../AGENTS.md) Step 4 and Step 8 while keeping solo onboarding fast, and added verification in `tests/test_v06_s5.py`.
+- [ ] **S5.2 — Release gates & Round 3 MCP A/B measurement *(Open)*:**
+  - Run `python pack.py`, `python -m unittest discover -v`, `python scripts/evaluate_demo.py`, `python scripts/audit_public.py`, and `python scripts/benchmark.py scale` (before/after `S2` and `S3`).
+  - Run Round 3 A/B on the 5,595-source test corpus via `python atlas.py serve --toolset consult` and record latency, token overhead, and precision in [AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md).
 
 ---
 

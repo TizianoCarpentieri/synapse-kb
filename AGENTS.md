@@ -69,7 +69,10 @@ external users / multiple roles?"
 - **Team / External**: show `candidate_internal_sources`, scaffold roles from
   presets (`role init NAME --preset external|team --exclude "PATTERN" --author "OWNER_NAME"`
   — always using the owner's name, never `agent`), and verify boundaries with
-  `role preview NAME`.
+  `role preview NAME`. For multi-role or production deployments, follow the
+  pre-go-live architecture workflow in `examples/skills/synapse-architect/SKILL.md`
+  (`atlas.toml` hygiene, governance drafts, glossary/bridge seeding, and
+  `atlas eval` sign-off).
 
 **Step 5 — answer rules.** Ask whether they want their own rules or the
 defaults. Worth asking about: their role and audience, answer language and
@@ -111,12 +114,16 @@ a physically filtered shareable bundle) and the `obsidian` folder beside it.
   answer from my documents."*
 - **Fast multi-turn / isolated roles / custom harnesses (including voice
   `STT -> LLM -> TTS`)**: recommend connecting via the persistent MCP stdio
-  server (`python atlas.py serve --workspace "WORKSPACE" [--role NAME]`) or
-  importing `atlas_core.client.SynapseClient` in-process (zero subprocess cold
+  server (`python atlas.py serve --workspace "WORKSPACE" [--role NAME] [--toolset minimal|consult|full]`)
+  or importing `atlas_core.client.SynapseClient` in-process (zero subprocess cold
   start, ~15–290 ms engine latency, immutable role boundary).
-- **Offline improvement loop**: mention opt-in `[telemetry] enabled = true` in
-  `atlas.toml`, `flag` / `flag_for_review`, `bridge`, and `calibrate inspect`
-  (plus the portable skill at `examples/skills/synapse-calibrate/SKILL.md`).
+- **Pre-go-live hardening & offline improvement loop**: for multi-role or
+  production sign-off, use `examples/skills/synapse-architect/SKILL.md` (with
+  `bridge --lint` and `eval` over `WORKSPACE/evals.jsonl`); for ongoing tuning,
+  mention opt-in `[telemetry] enabled = true` in `atlas.toml`
+  (`_atlas/telemetry.sqlite`), `flag` / `flag_for_review`, `bridge`,
+  `calibrate stats`, and `calibrate inspect` (plus the portable skill at
+  `examples/skills/synapse-calibrate/SKILL.md`).
 
 ## Developing the tool
 
