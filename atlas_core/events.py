@@ -6,10 +6,11 @@ signature: whoever can write the database can rewrite the whole chain.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 
+from .common import AtlasError
 from .index import connect
 
 
@@ -41,11 +42,26 @@ def head(db):
     return (row[0], row[1]) if row else (0, '')
 
 
-def read(index, since=0, limit=200):
+def read(index, since=0, limit=200, *, days=None, kind=None):
+    if days is not None and int(days) < 1:
+        raise AtlasError('--days must be >= 1.')
     with connect(index) as db:
         if not _has_table(db):
             return {'events': [], 'last_seq': 0, 'more': False}
-        rows = db.execute('SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?', (since, limit + 1)).fetchall()
+        clauses = ['seq>?']
+        params = [since]
+        if days is not None:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).strftime('%Y-%m-%dT%H:%M:%S')
+            clauses.append('substr(ts,1,19)>=?')
+            params.append(cutoff)
+        if kind is not None and str(kind).strip():
+            clauses.append('kind=?')
+            params.append(str(kind).strip())
+        params.append(limit + 1)
+        rows = db.execute(
+            'SELECT * FROM events WHERE ' + ' AND '.join(clauses) + ' ORDER BY seq LIMIT ?',
+            params,
+        ).fetchall()
         last = head(db)[0]
     items = [dict(r) | {'payload': json.loads(r['payload'])} for r in rows[:limit]]
     return {'events': items, 'last_seq': last, 'more': len(rows) > limit}

@@ -277,11 +277,12 @@ class Phase3EndToEndTests(unittest.TestCase):
     # --- 2. Telemetry opt-in, retention caps, mechanical friction, and inert review_queue ---
 
     def test_telemetry_opt_in_caps_friction_and_bare_index_flag(self):
-        # Default: usage.jsonl disabled -> consultation creates NO usage.jsonl
+        # Default: telemetry disabled -> consultation creates NO telemetry.sqlite or usage.jsonl
         _run_cli(['consult', 'plasterboard', '--workspace', str(self.work)])
         self.assertFalse((self.index / 'usage.jsonl').exists())
+        self.assertFalse((self.index / 'telemetry.sqlite').exists())
 
-        # Explicit `flag` STILL works when usage.jsonl is disabled, including on a bare index!
+        # Explicit `flag` STILL works when telemetry is disabled, including on a bare index!
         bare_idx = self.root / 'bare_idx'
         build(self.src, output=bare_idx)
         bare_flag = _run_cli(['flag', 'missing FAQ about email user@test.com', '--reason', 'missing_info', '--indice', str(bare_idx)])
@@ -289,7 +290,9 @@ class Phase3EndToEndTests(unittest.TestCase):
         self.assertEqual(bare_flag['trust'], 'owner_admin')
         self.assertIn('[EMAIL]', bare_flag['topic'])
         self.assertFalse((bare_idx / 'usage.jsonl').exists())
-        self.assertTrue((bare_idx / 'review_queue.jsonl').is_file())
+        self.assertTrue((bare_idx / 'telemetry.sqlite').is_file())
+        self.assertEqual(telemetry.read_usage(bare_idx), [])
+        self.assertEqual(len(telemetry.read_review_queue(bare_idx)), 1)
 
         # Enable opt-in telemetry with tight caps for testing
         self._enable_telemetry('max_entries = 12\nmax_days = 30\nmax_mib = 1\nflag_max_per_session = 2\nflag_max_per_hour = 5')
@@ -331,10 +334,13 @@ class Phase3EndToEndTests(unittest.TestCase):
 
         # Retention cap (`max_entries = 12`) & `max_days` pruning
         old_ts = (datetime.now(timezone.utc) - timedelta(days=120)).isoformat(timespec='seconds')
-        with (self.index / 'usage.jsonl').open('r+', encoding='utf-8') as fh:
-            old_content = fh.read()
-            fh.seek(0)
-            fh.write(json.dumps({'ts': old_ts, 'session_id': 'ancient', 'role': 'admin', 'command': 'search', 'query_redacted': 'old', 'hit_count': 0}) + '\n' + old_content)
+        with telemetry.connect_telemetry(self.index, write=True) as tdb:
+            tdb.execute(
+                "INSERT INTO queries(ts,session_id,role,model,command,query_redacted,hit_count) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (old_ts, 'ancient', 'admin', '', 'search', 'old', 0),
+            )
+            tdb.commit()
         for i in range(6):
             _run_cli(['search', f'plasterboard captest{i}', '--workspace', str(self.work), '--session', 'sess-cap'])
         pruned = telemetry.read_usage(self.index)

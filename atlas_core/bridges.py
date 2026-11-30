@@ -700,6 +700,309 @@ def expand_prose_candidates(db, index: Path, matched_bridges: list[dict],
     return out
 
 
+# --- Lint & dry-run diagnostics (v0.6 S4.2) ----------------------------------
+
+def _has_is_snapshot(db) -> bool:
+    return any(r[1] == 'is_snapshot' for r in db.execute('PRAGMA table_info(sources)').fetchall())
+
+
+def _dry_run_target(db, index: Path, target_kind: str, target_spec: str, has_snap: bool) -> tuple[int, list[str]]:
+    """Return `(hit_count, sample_paths)` for a bridge target without modifying state."""
+    live_where = "n.kind='passage' AND s.status IN ('ok','vuoto')" + (' AND s.is_snapshot=0' if has_snap else '')
+    if target_kind == 'terms':
+        toks = query_words(target_spec)
+        if not toks:
+            return 0, []
+        quoted = ['"' + t.replace('"', '""') + '"' for t in toks]
+        variants = ['"' + stem_prefix(t) + '"*' if len(t) >= 4 and t.isascii() and t.isalpha() else q
+                    for t, q in zip(toks, quoted)]
+        for parts in (quoted, variants):
+            expr = ' AND '.join(parts)
+            try:
+                cnt = db.execute(
+                    f'SELECT COUNT(*) FROM search JOIN nodes n ON n.id=search.rowid '
+                    f'JOIN sources s ON s.id=n.sid WHERE search MATCH ? AND {live_where}',
+                    (expr,),
+                ).fetchone()[0]
+            except sqlite3.OperationalError:
+                cnt = 0
+            if cnt > 0:
+                samples = [
+                    r[0] for r in db.execute(
+                        f'SELECT DISTINCT s.path FROM search JOIN nodes n ON n.id=search.rowid '
+                        f'JOIN sources s ON s.id=n.sid WHERE search MATCH ? AND {live_where} '
+                        f'ORDER BY s.path LIMIT 3',
+                        (expr,),
+                    ).fetchall()
+                ]
+                return int(cnt), samples
+        return 0, []
+    if target_kind == 'path':
+        cnt = db.execute(
+            "SELECT COUNT(*) FROM nodes n JOIN sources s ON s.id=n.sid "
+            "WHERE n.kind='passage' AND s.status IN ('ok','vuoto') AND (s.path=? OR s.path LIKE ?)",
+            (target_spec, target_spec + '/%'),
+        ).fetchone()[0]
+        if cnt > 0:
+            samples = [
+                r[0] for r in db.execute(
+                    "SELECT DISTINCT s.path FROM nodes n JOIN sources s ON s.id=n.sid "
+                    "WHERE n.kind='passage' AND s.status IN ('ok','vuoto') AND (s.path=? OR s.path LIKE ?) "
+                    "ORDER BY s.path LIMIT 3",
+                    (target_spec, target_spec + '/%'),
+                ).fetchall()
+            ]
+            return int(cnt), samples
+        from . import tables
+        if tables.has_tables(index):
+            with tables.connect_tables(index) as tdb:
+                trows = tdb.execute(
+                    'SELECT source_path, row_count FROM tables_catalog WHERE source_path=? OR source_path LIKE ?',
+                    (target_spec, target_spec + '/%'),
+                ).fetchall()
+                if trows:
+                    return int(sum(int(r['row_count'] or 0) for r in trows)), sorted({r['source_path'] for r in trows})[:3]
+        return 0, []
+    if target_kind == 'section':
+        try:
+            rel, heading = parse_section_spec(target_spec)
+        except AtlasError:
+            return 0, []
+        src = db.execute('SELECT id FROM sources WHERE path=? AND status IN ("ok","vuoto")', (rel,)).fetchone()
+        if src is None:
+            return 0, []
+        norm_h = _norm_expr(heading)
+        hnode = None
+        for cand in db.execute('SELECT * FROM nodes WHERE sid=? AND kind="heading" ORDER BY start', (src['id'],)):
+            crumbs = json.loads(cand['crumbs'] or '[]')
+            if _norm_expr(cand['title']) == norm_h or (crumbs and _norm_expr(crumbs[-1]) == norm_h):
+                hnode = cand
+                break
+        if hnode is None:
+            return 0, []
+        cnt = db.execute(
+            'SELECT COUNT(*) FROM nodes WHERE kind="passage" AND sid=? AND start>=? AND start<?',
+            (src['id'], hnode['start'], hnode['end']),
+        ).fetchone()[0]
+        return int(cnt), [rel] if cnt > 0 else []
+    if target_kind == 'table_filter':
+        try:
+            tname, pairs = parse_table_filter(target_spec)
+        except AtlasError:
+            return 0, []
+        from . import tables
+        if not tables.has_tables(index):
+            return 0, []
+        with tables.connect_tables(index) as tdb:
+            tm = tdb.execute('SELECT * FROM tables_catalog WHERE lower(name)=lower(?)', (tname,)).fetchone()
+            if tm is None:
+                return 0, []
+            cols = [dict(r) for r in tdb.execute('SELECT col_name, original_name FROM table_columns WHERE table_name=?', (tm['name'],))]
+            by_name = {c['col_name'].casefold(): c['col_name'] for c in cols}
+            by_orig = {c['original_name'].casefold(): c['col_name'] for c in cols}
+            clauses, params = [], []
+            for col, val in pairs:
+                cname = by_name.get(col.casefold()) or by_orig.get(col.casefold())
+                if not cname:
+                    return 0, []
+                clauses.append(f'LOWER(TRIM("{cname}")) = LOWER(TRIM(?))')
+                params.append(val)
+            cnt = tdb.execute(
+                f'SELECT COUNT(*) FROM "{tm["data_table"]}" WHERE ' + ' AND '.join(clauses),
+                params,
+            ).fetchone()[0]
+            return int(cnt), [tm['source_path']] if cnt > 0 else []
+    return 0, []
+
+
+def lint_bridges(index: Path, bridge_id: int | None = None, *, status: str | None = None,
+                 role_scope: str | None = None, df_threshold: float = 0.05) -> dict:
+    """Audit bridges for high-df single-word triggers, per-role phrase collisions, and dry-run target hits."""
+    index = Path(index)
+    with connect(index) as db:
+        if not exists(db):
+            return {
+                'total_live_passages': 0,
+                'df_threshold': df_threshold,
+                'checked': 0,
+                'warnings_total': 0,
+                'collisions': [],
+                'bridges': [],
+            }
+        has_snap = _has_is_snapshot(db)
+        live_where = "n.kind='passage' AND s.status IN ('ok','vuoto')" + (' AND s.is_snapshot=0' if has_snap else '')
+        total_live = int(db.execute(
+            f'SELECT COUNT(*) FROM nodes n JOIN sources s ON s.id=n.sid WHERE {live_where}'
+        ).fetchone()[0])
+
+        active_all = [
+            dict(r) for r in db.execute(
+                "SELECT * FROM bridges WHERE status != 'revoked' ORDER BY id"
+            ).fetchall()
+        ]
+        # Build normalized phrase collision index across all non-revoked bridges.
+        by_phrase: dict[str, list[dict]] = {}
+        for b in active_all:
+            for p in b['phrases'].split('|'):
+                pn = _norm_expr(p)
+                if pn:
+                    by_phrase.setdefault(pn, []).append(b)
+
+        collisions_by_id: dict[int, list[dict]] = {}
+        collisions_top: list[dict] = []
+        for pn, group in sorted(by_phrase.items()):
+            if len(group) < 2:
+                continue
+            for i in range(len(group)):
+                for j in range(i + 1, len(group)):
+                    a, b = group[i], group[j]
+                    ra, rb = a['role'], b['role']
+                    if ra == rb or ra == '*' or rb == '*':
+                        eff_role = ra if ra == rb else (rb if ra == '*' else ra)
+                        col_info = {
+                            'phrase_norm': pn,
+                            'bridge_ids': [a['id'], b['id']],
+                            'roles': [ra, rb],
+                            'effective_role': eff_role,
+                        }
+                        collisions_top.append(col_info)
+                        collisions_by_id.setdefault(a['id'], []).append({
+                            'kind': 'phrase_collision',
+                            'phrase_norm': pn,
+                            'colliding_bridge_id': b['id'],
+                            'roles': [ra, rb],
+                            'message': (
+                                f'Normalized phrase "{pn}" collides with bridge #{b["id"]} '
+                                f'(roles {ra} / {rb}).'
+                            ),
+                        })
+                        collisions_by_id.setdefault(b['id'], []).append({
+                            'kind': 'phrase_collision',
+                            'phrase_norm': pn,
+                            'colliding_bridge_id': a['id'],
+                            'roles': [rb, ra],
+                            'message': (
+                                f'Normalized phrase "{pn}" collides with bridge #{a["id"]} '
+                                f'(roles {rb} / {ra}).'
+                            ),
+                        })
+
+        # Select bridges to report on
+        if bridge_id is not None:
+            selected = [dict(r) for r in db.execute('SELECT * FROM bridges WHERE id=?', (bridge_id,)).fetchall()]
+            if not selected:
+                raise AtlasError('Bridge not found: ' + str(bridge_id))
+        else:
+            selected = [b for b in active_all]
+            if status is not None:
+                selected = [dict(r) for r in db.execute('SELECT * FROM bridges WHERE status=? ORDER BY id', (status,)).fetchall()]
+            if role_scope is not None:
+                selected = [b for b in selected if b['role'] == role_scope]
+
+        word_df_cache: dict[str, int] = {}
+
+        def _word_df(word: str) -> int:
+            if word in word_df_cache:
+                return word_df_cache[word]
+            expr = '"' + word.replace('"', '""') + '"'
+            try:
+                cnt = int(db.execute(
+                    f'SELECT COUNT(*) FROM search JOIN nodes n ON n.id=search.rowid '
+                    f'JOIN sources s ON s.id=n.sid WHERE search MATCH ? AND {live_where}',
+                    (expr,),
+                ).fetchone()[0])
+            except sqlite3.OperationalError:
+                cnt = 0
+            word_df_cache[word] = cnt
+            return cnt
+
+        items = []
+        warnings_total = 0
+        for b in selected:
+            warns = []
+            # 1. High-df single-word trigger check
+            for p in b['phrases'].split('|'):
+                pn = _norm_expr(p)
+                toks = pn.split()
+                if len(toks) == 1 and total_live > 0:
+                    df = _word_df(toks[0])
+                    ratio = df / total_live
+                    if ratio > df_threshold:
+                        warns.append({
+                            'kind': 'high_df_single_word',
+                            'phrase': p.strip(),
+                            'word': toks[0],
+                            'df': df,
+                            'total_live_passages': total_live,
+                            'df_ratio': round(ratio, 4),
+                            'message': (
+                                f'Single-word trigger "{p.strip()}" matches {df}/{total_live} live passages '
+                                f'({ratio * 100:.1f}% > {df_threshold * 100:.0f}% threshold); prefer a multi-word phrase.'
+                            ),
+                        })
+            # 2. Phrase collisions in overlapping roles
+            for cw in collisions_by_id.get(b['id'], ()):
+                warns.append(cw)
+            # 3. Structural validity & target dry-run hit count
+            valid, reason = check_target(db, index, b['target_kind'], b['target_spec'])
+            dry_hits, dry_samples = _dry_run_target(db, index, b['target_kind'], b['target_spec'], has_snap)
+            if not valid:
+                warns.append({
+                    'kind': 'invalid_target',
+                    'message': f'Structural target invalid: {reason}.',
+                })
+            elif dry_hits == 0:
+                warns.append({
+                    'kind': 'zero_dry_run_hits',
+                    'message': f'Target ({b["target_kind"]}:{b["target_spec"]}) currently matches 0 live hits.',
+                })
+            warnings_total += len(warns)
+            items.append({
+                'id': b['id'],
+                'status': b['status'],
+                'role': b['role'],
+                'phrases': b['phrases'],
+                'target_kind': b['target_kind'],
+                'target_spec': b['target_spec'],
+                'target_valid': valid,
+                'target_reason': reason,
+                'dry_run_hits': dry_hits,
+                'dry_run_samples': dry_samples,
+                'warnings': warns,
+            })
+
+    selected_ids = {it['id'] for it in items}
+    scoped_collisions = [c for c in collisions_top if any(bid in selected_ids for bid in c['bridge_ids'])]
+    return {
+        'total_live_passages': total_live,
+        'df_threshold': df_threshold,
+        'checked': len(items),
+        'warnings_total': warnings_total,
+        'collisions': scoped_collisions,
+        'bridges': items,
+    }
+
+
+def format_lint(data: dict) -> str:
+    if not data['bridges']:
+        return 'No bridges to lint.\n'
+    lines = [
+        f'# Bridge Lint ({data["checked"]} checked · {data["warnings_total"]} warning(s) · '
+        f'{data["total_live_passages"]} live passages, df>{data["df_threshold"] * 100:.0f}%)',
+    ]
+    for it in data['bridges']:
+        tag = 'OK' if not it['warnings'] else f'{len(it["warnings"])} WARNING(S)'
+        sample_str = (' · samples: ' + ', '.join(it['dry_run_samples'])) if it['dry_run_samples'] else ''
+        lines.append(
+            f'- #{it["id"]} [{it["status"]} · {tag}] role={it["role"]} '
+            f'({it["target_kind"]} -> {it["target_spec"]}) · dry_run_hits={it["dry_run_hits"]}{sample_str}'
+        )
+        lines.append(f'    phrases: {it["phrases"]}')
+        for w in it['warnings']:
+            lines.append(f'    ! [{w["kind"]}] {w["message"]}')
+    return '\n'.join(lines) + '\n'
+
+
 # --- CLI formatters ----------------------------------------------------------
 
 def format_bridges(items: list[dict]) -> str:

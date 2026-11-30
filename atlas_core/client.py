@@ -9,6 +9,7 @@ dispatch tool calls directly with `client.call_tool(name, arguments)`.
 from __future__ import annotations
 
 from pathlib import Path
+import sqlite3
 import time
 import uuid
 
@@ -24,7 +25,8 @@ class SynapseClient:
 
     def __init__(self, workspace: str | Path, *, role: str | None = None,
                  session_id: str | None = None, index: str | Path | None = None,
-                 toolset: str = 'full'):
+                 toolset: str = 'full', model: str | None = None,
+                 log_telemetry: bool = True):
         if index is not None:
             self.workspace = Path(workspace).resolve() if workspace else None
             self.index = Path(index).resolve()
@@ -36,6 +38,8 @@ class SynapseClient:
             raise AtlasError('Index missing. Run init or update first.')
         self._role_reloader = roles.RoleReloader(self.index, role)
         self.toolset = normalize_toolset(toolset)
+        self.model = telemetry.resolve_model(model)
+        self._log_telemetry = bool(log_telemetry)
         self.session_id = session_id or ('py-' + uuid.uuid4().hex[:12])
 
     @property
@@ -58,9 +62,25 @@ class SynapseClient:
         return guides.system_guidance(self.index, self.role)
 
     def _log(self, *, role=None, **kwargs):
+        if not self._log_telemetry:
+            return
         try:
-            telemetry.record_usage(self.index, role=role, session_id=self.session_id, **kwargs)
-        except (AtlasError, OSError, ValueError):
+            telemetry.record_usage(
+                self.index, role=role, session_id=self.session_id,
+                model=self.model or None, **kwargs,
+            )
+        except (AtlasError, OSError, sqlite3.Error, ValueError):
+            pass
+
+    def _log_error(self, command: str, error_kind: str, message: str):
+        if not self._log_telemetry:
+            return
+        try:
+            telemetry.record_error(
+                self.index, command=command, error_kind=error_kind, message=message,
+                role=self._role_reloader.role_name or 'admin', session_id=self.session_id,
+            )
+        except (AtlasError, OSError, sqlite3.Error, ValueError):
             pass
 
     def consult(self, query: str, *, scope: str = 'root', limit: int = 3,
@@ -82,6 +102,7 @@ class SynapseClient:
             conjunctive_hits=metrics.get('conjunctive_hits', 0),
             outside_filter_hits=metrics.get('outside_filter_hits', 0),
             outside_locations=metrics.get('outside_locations', []),
+            bridges=metrics.get('bridges', []),
             ms=(time.perf_counter() - t0) * 1000.0,
             refs_read=metrics.get('refs_read', []),
         )
@@ -106,6 +127,7 @@ class SynapseClient:
             conjunctive_hits=metrics.get('conjunctive_hits', 0),
             outside_filter_hits=of['elsewhere_allowed'] if of else 0,
             outside_locations=of.get('top_locations', []) if of else [],
+            bridges=metrics.get('bridges', []),
             ms=(time.perf_counter() - t0) * 1000.0,
             refs_read=metrics.get('refs_read', []),
         )
@@ -183,6 +205,7 @@ class SynapseClient:
             hit_count=data['returned'], conjunctive_hits=data.get('conjunctive_hits', data['returned']),
             outside_filter_hits=of['elsewhere_allowed'] if of else 0,
             outside_locations=of.get('top_locations', []) if of else [],
+            bridges=data.get('bridges', []),
             ms=data.get('ms', 0.0),
         )
         return data
@@ -247,73 +270,77 @@ class SynapseClient:
     def call_tool(self, name: str, arguments: dict | None = None) -> dict:
         """Dispatch one LLM tool call in-process under the immutable role boundary."""
         args = arguments or {}
-        allowed = {t['name'] for t in self.tools_schema()}
-        if name not in allowed:
-            raise AtlasError('Unknown or disallowed tool: ' + str(name))
-        if name == 'consult':
-            return self.consult(
-                args['query'], scope=args.get('scope', 'root'),
-                limit=args.get('limit', 3), max_chars=args.get('max_chars', 9000),
-            )
-        if name == 'search':
-            return self.search(
-                args['query'], scope=args.get('scope', 'root'),
-                limit=args.get('limit', 6), max_chars=args.get('max_chars'),
-            )
-        if name == 'explore':
-            return self.explore(args.get('reference', 'root'), offset=args.get('offset', 0),
-                                max_chars=args.get('max_chars'))
-        if name == 'read':
-            return {'records': self.read(
-                args['references'], section=bool(args.get('section', False)),
-                neighbors=args.get('neighbors', 0), max_chars=args.get('max_chars', 12000),
-                offset=args.get('offset', 0), verify=bool(args.get('verify', False)),
-            )}
-        if name == 'overview':
-            parts = [args[k] for k in ('facet', 'key', 'value') if args.get(k) is not None]
-            return self.overview(
-                *parts, scope=args.get('scope', 'root'),
-                limit=args.get('limit', 50), offset=args.get('offset', 0),
-                max_chars=args.get('max_chars', 6000), full=args.get('full', False),
-                orphans=args.get('orphans', False), broken=args.get('broken', False),
-                metadata=args.get('metadata', False), every=args.get('all', False),
-                to=args.get('to'), source=args.get('from'), by=args.get('by'), timeline=args.get('timeline', False),
-            )
-        if name == 'guide':
-            return guides.show(self.index, args.get('scope', 'root'), role=self.role)
-        if name == 'table_list':
-            full = bool(args.get('full', False))
-            return self.table_list(
-                scope=args.get('scope', ''),
-                offset=args.get('offset', 0),
-                max_chars=args.get('max_chars', 200000 if full else 8000),
-                full=full,
-            )
-        if name == 'table_schema':
-            return self.table_schema(args['table'])
-        if name == 'table_query':
-            return self.table_query(
-                args['table'], query=args.get('query'),
-                where=args.get('where') or (), exact=bool(args.get('exact', False)),
-                min_vals=args.get('min') or (), max_vals=args.get('max') or (),
-                joins=args.get('joins') or (), group_by=args.get('group_by'),
-                sort=args.get('sort'), limit=args.get('limit', 20),
-                offset=args.get('offset', 0), max_chars=args.get('max_chars', 8000),
-            )
-        if name == 'table_count':
-            return self.table_count(
-                args['table'], query=args.get('query'),
-                where=args.get('where') or (), exact=bool(args.get('exact', False)),
-                min_vals=args.get('min') or (), max_vals=args.get('max') or (),
-                joins=args.get('joins') or (), by=args.get('by'),
-                stats=args.get('stats'), limit=args.get('limit', 50),
-            )
-        if name == 'flag_for_review':
-            return self.flag(
-                args['topic'], reason=args.get('reason', 'other'),
-                note=args.get('note', ''), query=args.get('query', ''),
-                cited_refs=args.get('cited_refs') or (),
-            )
-        if name == 'status':
-            return self.status()
-        raise AtlasError('Unknown tool: ' + str(name))
+        try:
+            allowed = {t['name'] for t in self.tools_schema()}
+            if name not in allowed:
+                raise AtlasError('Unknown or disallowed tool: ' + str(name))
+            if name == 'consult':
+                return self.consult(
+                    args['query'], scope=args.get('scope', 'root'),
+                    limit=args.get('limit', 3), max_chars=args.get('max_chars', 9000),
+                )
+            if name == 'search':
+                return self.search(
+                    args['query'], scope=args.get('scope', 'root'),
+                    limit=args.get('limit', 6), max_chars=args.get('max_chars'),
+                )
+            if name == 'explore':
+                return self.explore(args.get('reference', 'root'), offset=args.get('offset', 0),
+                                    max_chars=args.get('max_chars'))
+            if name == 'read':
+                return {'records': self.read(
+                    args['references'], section=bool(args.get('section', False)),
+                    neighbors=args.get('neighbors', 0), max_chars=args.get('max_chars', 12000),
+                    offset=args.get('offset', 0), verify=bool(args.get('verify', False)),
+                )}
+            if name == 'overview':
+                parts = [args[k] for k in ('facet', 'key', 'value') if args.get(k) is not None]
+                return self.overview(
+                    *parts, scope=args.get('scope', 'root'),
+                    limit=args.get('limit', 50), offset=args.get('offset', 0),
+                    max_chars=args.get('max_chars', 6000), full=args.get('full', False),
+                    orphans=args.get('orphans', False), broken=args.get('broken', False),
+                    metadata=args.get('metadata', False), every=args.get('all', False),
+                    to=args.get('to'), source=args.get('from'), by=args.get('by'), timeline=args.get('timeline', False),
+                )
+            if name == 'guide':
+                return guides.show(self.index, args.get('scope', 'root'), role=self.role)
+            if name == 'table_list':
+                full = bool(args.get('full', False))
+                return self.table_list(
+                    scope=args.get('scope', ''),
+                    offset=args.get('offset', 0),
+                    max_chars=args.get('max_chars', 200000 if full else 8000),
+                    full=full,
+                )
+            if name == 'table_schema':
+                return self.table_schema(args['table'])
+            if name == 'table_query':
+                return self.table_query(
+                    args['table'], query=args.get('query'),
+                    where=args.get('where') or (), exact=bool(args.get('exact', False)),
+                    min_vals=args.get('min') or (), max_vals=args.get('max') or (),
+                    joins=args.get('joins') or (), group_by=args.get('group_by'),
+                    sort=args.get('sort'), limit=args.get('limit', 20),
+                    offset=args.get('offset', 0), max_chars=args.get('max_chars', 8000),
+                )
+            if name == 'table_count':
+                return self.table_count(
+                    args['table'], query=args.get('query'),
+                    where=args.get('where') or (), exact=bool(args.get('exact', False)),
+                    min_vals=args.get('min') or (), max_vals=args.get('max') or (),
+                    joins=args.get('joins') or (), by=args.get('by'),
+                    stats=args.get('stats'), limit=args.get('limit', 50),
+                )
+            if name == 'flag_for_review':
+                return self.flag(
+                    args['topic'], reason=args.get('reason', 'other'),
+                    note=args.get('note', ''), query=args.get('query', ''),
+                    cited_refs=args.get('cited_refs') or (),
+                )
+            if name == 'status':
+                return self.status()
+            raise AtlasError('Unknown tool: ' + str(name))
+        except (AtlasError, OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            self._log_error(str(name), type(exc).__name__, str(exc))
+            raise

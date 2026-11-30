@@ -19,7 +19,7 @@ Quick map of the `synapse-kb` repository (`v0.5.0` + post-release A/B optimizati
 | [docs/OVERVIEW.md](docs/OVERVIEW.md) | High-level conceptual model: sources, passages, lenses, readings, insights, precedents, and verifiable counts. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Engine layout, SQLite schemas (`atlas.sqlite`, `tables.sqlite`), WAL concurrency, and module boundaries. |
 | [docs/DESIGN_V05.md](docs/DESIGN_V05.md) | Implemented v0.5 specification: streaming tabular engine, consultation roles, lexical bridges, redacted telemetry, and calibration. |
-| [docs/DESIGN_V06.md](docs/DESIGN_V06.md) | v0.6 surgical spec (**`S1`–`S3` implemented**; **`S4–S5` planned**), verified code findings (`D1–D13`), anti-scope-creep boundaries, and evidence-gated `v0.7+` reserve. |
+| [docs/DESIGN_V06.md](docs/DESIGN_V06.md) | v0.6 surgical spec (**`S1`–`S4` implemented**; **`S5` planned**), verified code findings (`D1–D13`), anti-scope-creep boundaries, and evidence-gated `v0.7+` reserve. |
 | [docs/CLI.md](docs/CLI.md) · [docs/CONTRACT.md](docs/CONTRACT.md) | Complete CLI / Italian-English alias reference, MCP tool list, and output/compatibility contracts. |
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) · [docs/FORMATS.md](docs/FORMATS.md) | Step-by-step workspace onboarding and supported file extractors (stdlib + optional `pypdf` / `xlrd`). |
 | [docs/EVOLUTION.md](docs/EVOLUTION.md) · [docs/ROADMAP.md](docs/ROADMAP.md) | Architectural evolution, invariants, and planned reliability/adoption milestones. |
@@ -31,8 +31,8 @@ Quick map of the `synapse-kb` repository (`v0.5.0` + post-release A/B optimizati
 | Path | Role |
 | --- | --- |
 | [atlas.py](atlas.py) · [pack.py](pack.py) | CLI entry point and portable zipapp builder (`dist/atlas.pyz`). |
-| [atlas_core/](atlas_core/) | Core Python engine: `index.py`, `extract.py`, `tables.py`, `graph.py`, `view.py`, `consult.py`, `overview.py`, `memory.py`, `readings.py`, `roles.py`, `bridges.py`, `calibrate.py`, `telemetry.py`, `guides.py`, `visuals.py`, `workspace.py`, `client.py`, `mcp_server.py`, `cli.py`. |
-| [tests/](tests/) | Deterministic synthetic unit/integration test suite (currently 288 tests). |
+| [atlas_core/](atlas_core/) | Core Python engine: `index.py`, `extract.py`, `tables.py`, `graph.py`, `view.py`, `consult.py`, `overview.py`, `memory.py`, `readings.py`, `roles.py`, `bridges.py`, `calibrate.py`, `evals.py`, `telemetry.py`, `guides.py`, `visuals.py`, `workspace.py`, `client.py`, `mcp_server.py`, `cli.py`. |
+| [tests/](tests/) | Deterministic synthetic unit/integration test suite (currently 295 tests). |
 | [scripts/](scripts/) | Verification and benchmark runners: `audit_public.py`, `evaluate_demo.py`, `benchmark.py`, `benchmark_rag.py`. |
 | [examples/](examples/) · [schemas/](schemas/) | Sample lenses, portable calibration skill (`examples/skills/synapse-calibrate/SKILL.md`), and JSON schemas. |
 

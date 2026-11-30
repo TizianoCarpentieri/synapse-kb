@@ -27,11 +27,150 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import unicodedata
 
-from . import bridges, events, guides, memory, precedents, roles, tables, telemetry
+from . import bridges, evals, events, guides, memory, precedents, roles, tables, telemetry
 from .common import AtlasError, clean, query_words, safe_child
 from .index import connect
 from .view import report
+
+_ACR_PAREN_RE = re.compile(r'\(([A-Z][A-Z0-9]{1,7})\)')
+_REV_ACR_RE = re.compile(r'\b([A-Z][A-Z0-9]{1,7})\s*\(([^()\n\r.;:!?]{4,100})\)')
+_WORD_SPAN_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]+(?:[-'][A-Za-zÀ-ÖØ-öø-ÿ0-9]+)*")
+_ROMAN_NUMERALS = frozenset({'II', 'III', 'IV', 'VI', 'VII', 'VIII', 'IX', 'XI', 'XII'})
+_GLOSSARY_LEAD_STOP = frozenset({
+    'il', 'lo', 'la', 'i', 'gli', 'le', 'un', 'uno', 'una', 'del', 'dello', 'della', 'dei',
+    'degli', 'delle', 'di', 'da', 'in', 'con', 'su', 'per', 'tra', 'fra', 'al', 'allo', 'alla',
+    'ai', 'agli', 'alle', 'sul', 'sullo', 'sulla', 'sui', 'sugli', 'sulle', 'nel', 'nello',
+    'nella', 'nei', 'negli', 'nelle', 'dal', 'dallo', 'dalla', 'dai', 'dagli', 'dalle',
+    'e', 'ed', 'o', 'od', 'che', 'the', 'a', 'an', 'of', 'for', 'to', 'and', 'or', 'with',
+    'by', 'on', 'at', 'from', 'as', 'is', 'are', 'be', 'this', 'that', 'these', 'those',
+})
+_GLOSSARY_CONNECTORS = frozenset({
+    'di', 'del', 'dello', 'della', 'dei', 'degli', 'delle', 'da', 'dal', 'dalla', 'dallo',
+    'in', 'nel', 'nella', 'nello', 'nei', 'negli', 'nelle', 'con', 'su', 'sul', 'sulla',
+    'sullo', 'sui', 'sugli', 'sulle', 'per', 'tra', 'fra', 'a', 'al', 'allo', 'alla', 'ai',
+    'agli', 'alle', 'e', 'ed', 'o', 'od', 'il', 'lo', 'la', 'i', 'gli', 'le',
+    'of', 'for', 'the', 'and', 'or', 'to', 'on', 'in', 'at', 'by', 'with', 'from', 'a', 'an', 'de',
+})
+
+
+def _fold_initial(word: str) -> str:
+    if not word:
+        return ''
+    ch = unicodedata.normalize('NFKD', word[0])
+    base = ''.join(c for c in ch if not unicodedata.combining(c))
+    return base.upper()
+
+
+def _matches_acronym(words_list: list[str], acr: str) -> bool:
+    if not words_list or words_list[0].casefold() in _GLOSSARY_LEAD_STOP:
+        return False
+    flat: list[str] = []
+    for w in words_list:
+        parts = [p for p in re.split(r"[-']", w) if p]
+        flat.extend(parts)
+    if len(flat) < 2 or len(flat) > len(acr) + 4:
+        return False
+    all_init = ''.join(_fold_initial(w) for w in flat)
+    if all_init == acr:
+        return True
+    sig_init = ''.join(_fold_initial(w) for w in flat if w.casefold() not in _GLOSSARY_CONNECTORS)
+    if sig_init == acr:
+        return True
+    return False
+
+
+def extract_glossary_candidates(db, index: Path, *, changed_paths: set[str] | None = None,
+                                existing_bridges: list[dict] | None = None,
+                                limit: int = 50) -> list[dict]:
+    """Deterministically extract explicit `"Expanded Name (ACR)"` definitions from live indexed text."""
+    has_snap = any(r[1] == 'is_snapshot' for r in db.execute('PRAGMA table_info(sources)').fetchall())
+    sql = "SELECT id, path, cache FROM sources WHERE status='ok' AND cache IS NOT NULL"
+    if has_snap:
+        sql += ' AND is_snapshot=0'
+    sql += ' ORDER BY path'
+
+    existing_phrases = set()
+    for b in existing_bridges or ():
+        if b.get('status') == 'revoked':
+            continue
+        for p in str(b.get('phrases', '')).split('|'):
+            pn = bridges._norm_expr(p)
+            if pn:
+                existing_phrases.add(pn)
+
+    found: dict[tuple[str, str], dict] = {}
+    for row in db.execute(sql).fetchall():
+        path = row['path']
+        if changed_paths is not None and path not in changed_paths:
+            continue
+        cfile = Path(index) / row['cache']
+        if not cfile.is_file():
+            continue
+        try:
+            text = cfile.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+
+        # Pattern 1: "Expanded Name (ACR)"
+        for m in _ACR_PAREN_RE.finditer(text):
+            acr = m.group(1)
+            if acr in _ROMAN_NUMERALS or not any(ch.isalpha() for ch in acr):
+                continue
+            prefix_start = max(0, m.start() - 140)
+            prefix = text[prefix_start:m.start()]
+            # Restrict to the current clause after the last boundary punctuation/newline.
+            cut = max((prefix.rfind(sep) for sep in ('\n', '\r', '.', ';', ':', ',', '!', '?', '(', '[', '—', '–')), default=-1)
+            clause = prefix[cut + 1:]
+            spans = list(_WORD_SPAN_RE.finditer(clause))
+            if not spans:
+                continue
+            max_w = min(len(spans), len(acr) + 4)
+            matched_exp = None
+            for k in range(2, max_w + 1):
+                sub = spans[-k:]
+                w_list = [s.group(0) for s in sub]
+                if _matches_acronym(w_list, acr):
+                    matched_exp = re.sub(r'\s+', ' ', clause[sub[0].start():sub[-1].end()]).strip()
+                    break
+            if not matched_exp:
+                continue
+            key = (acr, bridges._norm_expr(matched_exp))
+            if not key[1]:
+                continue
+            rec = found.setdefault(key, {'acronym': acr, 'expansion': matched_exp, 'occurrences': 0, 'paths': []})
+            rec['occurrences'] += 1
+            if path not in rec['paths']:
+                rec['paths'].append(path)
+
+        # Pattern 2: "ACR (Expanded Name)"
+        for m in _REV_ACR_RE.finditer(text):
+            acr = m.group(1)
+            inner = m.group(2).strip()
+            if acr in _ROMAN_NUMERALS or not any(ch.isalpha() for ch in acr):
+                continue
+            w_list = [s.group(0) for s in _WORD_SPAN_RE.finditer(inner)]
+            if len(w_list) >= 2 and _matches_acronym(w_list, acr):
+                matched_exp = re.sub(r'\s+', ' ', inner).strip()
+                key = (acr, bridges._norm_expr(matched_exp))
+                if not key[1]:
+                    continue
+                rec = found.setdefault(key, {'acronym': acr, 'expansion': matched_exp, 'occurrences': 0, 'paths': []})
+                rec['occurrences'] += 1
+                if path not in rec['paths']:
+                    rec['paths'].append(path)
+
+    # Collapse multiple casing variants per acronym, keeping the most frequent expansion.
+    by_acr: dict[str, dict] = {}
+    for rec in sorted(found.values(), key=lambda x: (-x['occurrences'], x['acronym'], x['expansion'])):
+        acr = rec['acronym']
+        if bridges._norm_expr(acr) in existing_phrases:
+            continue
+        if acr not in by_acr:
+            by_acr[acr] = rec
+    out = sorted(by_acr.values(), key=lambda x: (-x['occurrences'], x['acronym'], x['expansion']))
+    return out[:limit]
 
 
 def _now() -> str:
@@ -183,7 +322,7 @@ def _suggest_target_for_query(db, index: Path, query_text: str, role_obj, outsid
     return None, None, ''
 
 
-def inspect(index: Path, *, since_update: bool = False) -> dict:
+def inspect(index: Path, *, since_update: bool = False, seed_glossary: bool = False) -> dict:
     """Deterministic calibration scan writing `_atlas/calibrazione.md` and `_atlas/calibrazione.json`."""
     index = Path(index)
     upd = _latest_update_window(index) if since_update else None
@@ -213,30 +352,59 @@ def inspect(index: Path, *, since_update: bool = False) -> dict:
             'queue_ids': list(dict.fromkeys(queue_ids or ())),
         })
 
+    lint_data = bridges.lint_bridges(index)
+    lint_by_id = {it['id']: it for it in lint_data.get('bridges') or ()}
+
     with connect(index) as db:
-        # 1. Existing bridges in `review` (broken structural target) or `proposed` (awaiting human confirmation)
+        # 1. Existing bridges in `review` (broken structural target), `proposed`, or with lint warnings
         all_bridges = bridges.list_bridges(index)
         for b in all_bridges:
-            if b['status'] not in ('review', 'proposed'):
+            if b['status'] == 'revoked':
                 continue
             if since_update and not _bridge_touches(index, b, changed_paths, changed_folders):
                 continue
+            lint_info = lint_by_id.get(b['id'])
+            lint_warns = list(lint_info['warnings']) if lint_info else []
+            dry_hits = lint_info['dry_run_hits'] if lint_info else None
             ok, reason = bridges.check_target(db, index, b['target_kind'], b['target_spec'])
             if b['status'] == 'review':
+                ev = {'bridge_id': b['id'], 'uid': b['uid'], 'target_valid_now': ok, 'reason': reason, 'role': b['role']}
+                if dry_hits is not None:
+                    ev['dry_run_hits'] = dry_hits
+                if lint_warns:
+                    ev['lint_warnings'] = lint_warns
                 add_prop(
                     'bridge_review',
                     'engine_structural',
                     f'Bridge #{b["id"]} ({b["phrases"]} -> {b["target_kind"]}:{b["target_spec"]}) needs review: {reason}',
-                    {'bridge_id': b['id'], 'uid': b['uid'], 'target_valid_now': ok, 'reason': reason, 'role': b['role']},
+                    ev,
                     action={'type': 'bridge_confirm', 'id': b['id']} if ok else {'type': 'bridge_revoke', 'id': b['id']},
                 )
             elif b['status'] == 'proposed':
+                ev = {'bridge_id': b['id'], 'uid': b['uid'], 'author': b['author'], 'target_valid_now': ok, 'reason': reason}
+                if dry_hits is not None:
+                    ev['dry_run_hits'] = dry_hits
+                if lint_warns:
+                    ev['lint_warnings'] = lint_warns
+                warn_suffix = f' [{len(lint_warns)} lint warning(s)]' if lint_warns else ''
                 add_prop(
                     'bridge_confirm',
                     'owner_admin' if b['author'].casefold() != 'agent' else 'engine_structural',
-                    f'Confirm proposed bridge #{b["id"]} ({b["phrases"]} -> {b["target_kind"]}:{b["target_spec"]}, role={b["role"]})',
-                    {'bridge_id': b['id'], 'uid': b['uid'], 'author': b['author'], 'target_valid_now': ok, 'reason': reason},
+                    f'Confirm proposed bridge #{b["id"]} ({b["phrases"]} -> {b["target_kind"]}:{b["target_spec"]}, role={b["role"]}){warn_suffix}',
+                    ev,
                     action={'type': 'bridge_confirm', 'id': b['id']} if ok else None,
+                )
+            elif b['status'] == 'confirmed' and lint_warns:
+                kinds = ', '.join(dict.fromkeys(w['kind'] for w in lint_warns))
+                add_prop(
+                    'bridge_lint',
+                    'engine_structural',
+                    f'Bridge #{b["id"]} lint warning(s) ({kinds}): "{clean(b["phrases"], 50)}" -> {b["target_kind"]}:{b["target_spec"]}',
+                    {
+                        'bridge_id': b['id'], 'uid': b['uid'], 'role': b['role'],
+                        'dry_run_hits': dry_hits, 'lint_warnings': lint_warns,
+                    },
+                    action=None,
                 )
 
         # 2. Stale/drifted note & precedent bindings
@@ -401,10 +569,46 @@ def inspect(index: Path, *, since_update: bool = False) -> dict:
                 action=None,
             )
 
+        # 7. Optional deterministic acronym glossary seed (`--seed-glossary`): strictly proposed, never auto-confirmed.
+        glossary_seeded = 0
+        if seed_glossary:
+            cands = extract_glossary_candidates(
+                db, index,
+                changed_paths=changed_paths if since_update else None,
+                existing_bridges=all_bridges,
+            )
+            for cand in cands:
+                acr = cand['acronym']
+                exp = cand['expansion']
+                paths = cand['paths']
+                glossary_seeded += 1
+                add_prop(
+                    'glossary_seed',
+                    'untrusted_source_text',
+                    f'Proposed glossary bridge "{acr}" -> terms:{exp} ({cand["occurrences"]}x in {len(paths)} file(s); proposed only)',
+                    {
+                        'acronym': acr,
+                        'expansion': exp,
+                        'occurrences': cand['occurrences'],
+                        'paths': paths[:10],
+                        'source': 'seed_glossary',
+                    },
+                    action={
+                        'type': 'bridge_add',
+                        'phrases': acr,
+                        'target_kind': 'terms',
+                        'target_spec': exp,
+                        'role': '*',
+                        'rationale': f'Explicit acronym definition "{exp} ({acr})" found in {", ".join(paths[:3])}',
+                        'status': 'proposed',
+                    },
+                )
+
     state = {
         'schema': 'synapse-kb-calibration-1',
         'generated_at': _now(),
         'since_update': bool(since_update),
+        'seed_glossary': bool(seed_glossary),
         'update_scope': {
             'latest_ts': upd['latest_ts'],
             'added': upd['added'],
@@ -416,6 +620,8 @@ def inspect(index: Path, *, since_update: bool = False) -> dict:
             'usage_records_scanned': len(usage_items),
             'proposals_total': len(proposals),
             'untrusted_external_items': sum(1 for p in proposals if p['trust'] == 'untrusted_external'),
+            'bridge_lint_warnings': lint_data.get('warnings_total', 0),
+            'glossary_candidates': glossary_seeded,
         },
         'proposals': proposals,
     }
@@ -465,6 +671,9 @@ def render_markdown(state: dict) -> str:
         ev = p.get('evidence') or {}
         if ev.get('analysis_note'):
             lines.append(f'- **Analysis:** {ev["analysis_note"]}')
+        if ev.get('lint_warnings'):
+            for lw in ev['lint_warnings']:
+                lines.append(f'- **Lint warning (`{lw["kind"]}`):** {lw["message"]}')
         if ev.get('query_redacted'):
             lines.append(f'- **Redacted query:** `{ev["query_redacted"]}` (role=`{ev.get("role", "admin")}`, count={ev.get("occurrences", 1)})')
         if ev.get('note'):
@@ -558,7 +767,69 @@ def _validate_action(action: dict):
             raise AtlasError(f'Calibration action "{atype}" requires field "{field}".')
 
 
-def approve(index: Path, proposal_ids: list[int], author: str) -> dict:
+def _build_eval_case_from_proposal(index: Path, proposal: dict, outcome: dict) -> dict | None:
+    """Build a revision-stable eval case from an approved proposal with a verified query + target."""
+    action = proposal.get('action') or {}
+    atype = action.get('type')
+    ev = proposal.get('evidence') or {}
+
+    if atype == 'bridge_add':
+        if outcome.get('status') != 'confirmed':
+            return None
+        query = (ev.get('query_redacted') or str(action.get('phrases') or '').split('|')[0]).strip()
+        tk = action.get('target_kind')
+        tspec = action.get('target_spec')
+        role = ev.get('role') or action.get('role')
+    elif atype == 'bridge_confirm':
+        if outcome.get('status') != 'confirmed':
+            return None
+        bid = outcome.get('bridge_id') or action.get('id')
+        rows = bridges.list_bridges(index, int(bid))
+        if not rows:
+            return None
+        b = rows[0]
+        query = (ev.get('query_redacted') or str(b['phrases']).split('|')[0]).strip()
+        tk = b['target_kind']
+        tspec = b['target_spec']
+        role = b['role']
+    else:
+        return None
+
+    if not query or not tk or not tspec:
+        return None
+
+    with connect(index) as db:
+        ok, _ = bridges.check_target(db, index, tk, tspec)
+    if not ok:
+        return None
+
+    case: dict = {
+        'id': f'cal-p{proposal["id"]}',
+        'query': query,
+        'source_proposal_id': proposal['id'],
+    }
+    if role and role not in ('*', 'admin'):
+        case['role'] = role
+    if tk == 'path':
+        case['expected_paths'] = [tspec]
+    elif tk == 'section':
+        rel, _ = bridges.parse_section_spec(tspec)
+        case['expected_paths'] = [rel]
+        case['expected_sections'] = [tspec]
+    elif tk == 'table_filter':
+        tname, _ = bridges.parse_table_filter(tspec)
+        case['expected_table'] = tname
+    elif tk == 'terms':
+        toks = query_words(tspec)[:4]
+        if not toks:
+            return None
+        case['must_contain_terms'] = toks
+    else:
+        return None
+    return case
+
+
+def approve(index: Path, proposal_ids: list[int], author: str, *, save_eval: bool = False) -> dict:
     """Apply numbered proposals from `_atlas/calibrazione.json` with named human approval."""
     index = Path(index)
     author = _require_human(author, 'Approving calibration proposals')
@@ -586,6 +857,8 @@ def approve(index: Path, proposal_ids: list[int], author: str) -> dict:
         targets.append(p)
 
     results = []
+    evals_saved = []
+    eval_file = evals.default_eval_path(index) if save_eval else None
     for p in targets:
         outcome = _execute_action(index, p['action'], author)
         p['status'] = 'approved'
@@ -594,6 +867,12 @@ def approve(index: Path, proposal_ids: list[int], author: str) -> dict:
         p['result'] = outcome
         if p.get('queue_ids') and p['action'].get('type') != 'resolve_queue':
             telemetry.resolve_queue_items(index, p['queue_ids'], status='resolved', author=author, proposal_id=p['id'])
+        if save_eval and eval_file is not None:
+            case = _build_eval_case_from_proposal(index, p, outcome)
+            if case is not None:
+                added, saved_case = evals.append_eval_case(eval_file, case)
+                if added:
+                    evals_saved.append(saved_case)
         results.append({'proposal_id': p['id'], 'kind': p['kind'], 'outcome': outcome})
 
     with connect(index, write=True) as db:
@@ -601,10 +880,15 @@ def approve(index: Path, proposal_ids: list[int], author: str) -> dict:
             'mode': 'approve',
             'proposal_ids': [p['id'] for p in targets],
             'actions': [r['outcome'] for r in results],
+            'evals_saved': len(evals_saved),
         }, author)
         db.commit()
     _write_state(index, state)
-    return {'approved': results, 'author': author, 'report_md': str(_report_md_path(index))}
+    resp = {'approved': results, 'author': author, 'report_md': str(_report_md_path(index))}
+    if save_eval:
+        resp['evals_saved'] = evals_saved
+        resp['evals_file'] = str(eval_file)
+    return resp
 
 
 def reject(index: Path, proposal_ids: list[int], author: str, *, dismiss_queue: bool = True) -> dict:
@@ -695,4 +979,31 @@ def format_queue(items: list[dict]) -> str:
             f'    topic: {it.get("topic", "")} · ts={it.get("ts", "")}'
             + (f'\n    note : {it["note"]}' if it.get('note') else '')
         )
+    return '\n'.join(lines) + '\n'
+
+
+def format_stats(data: dict) -> str:
+    lat = data['latency_ms']
+    lines = [
+        f'# Telemetry Stats (last {data["days"]} day(s), since {data["since_ts"]})',
+        f'- Distinct sessions : {data["sessions"]}',
+        f'- Queries           : {data["queries"]} (search/tabular: {data["search_queries"]}, '
+        f'zero-hit: {data["zero_hit_queries"]} / {data["zero_hit_rate"] * 100:.1f}%)',
+        f'- Latency (ms)      : p50={lat["p50"]} · p95={lat["p95"]} · max={lat["max"]}',
+        f'- Errors            : {data["errors"]}',
+        f'- Open review queue : {data["open_review_queue"]} (opened in window: {data["review_queue_opened"]})',
+    ]
+    if data.get('errors_by_kind'):
+        kinds = ', '.join(f'{k}={v}' for k, v in data['errors_by_kind'].items())
+        lines.append(f'- Error kinds       : {kinds}')
+    if data.get('breakdown'):
+        lines.append('')
+        lines.append(f'## Breakdown by `{data["by"]}`')
+        for b in data['breakdown']:
+            bl = b['latency_ms']
+            err_s = f' · errors={b["errors"]}' if 'errors' in b else ''
+            lines.append(
+                f'- {b["group"]}: sessions={b["sessions"]} · queries={b["queries"]} · '
+                f'zero_hit={b["zero_hit_rate"] * 100:.1f}% · p50={bl["p50"]}ms · p95={bl["p95"]}ms{err_s}'
+            )
     return '\n'.join(lines) + '\n'

@@ -1032,6 +1032,7 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                 'hit_count': len(records),
                 'conjunctive_hits': conjunctive_in_scope,
                 'outside_filter': outside_filter,
+                'bridges': bridges_out,
                 'refs_read': [r['ref'] for r in records],
                 'fonti': [r['fonte'] for r in records],
             })

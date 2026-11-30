@@ -27,7 +27,10 @@ from . import events
 PROTOCOLS = ('2025-06-18', '2025-03-26', '2024-11-05')
 REF = {'type': 'string', 'description': 'Full hash-suffixed reference such as n12-1a2b3c4d, or a relative source path.'}
 REFS = {'type': 'array', 'items': REF, 'minItems': 1, 'maxItems': 64}
-FLAG_REASONS = ['no_answer', 'missing_info', 'wrong_terminology', 'ambiguous_scope', 'outdated_source', 'possible_error', 'other']
+FLAG_REASONS = [
+    'no_answer', 'missing_info', 'wrong_terminology', 'ambiguous_scope',
+    'outdated_source', 'possible_error', 'wrong_answer', 'escalated', 'other',
+]
 # Tools allowed even under a `readonly` role despite `readOnlyHint: False` (inert review queue only).
 READONLY_EXTRA_TOOLS = frozenset({'flag_for_review'})
 # Admin-only calibration and bridge tools (never exposed to `readonly` roles).
@@ -185,6 +188,8 @@ TOOLS = [
           'wording changed. Show these to a person; do not accept them yourself.'),
     _tool('events', 'Append-only journal of index and memory changes after a sequence number.',
           {'since': {'type': 'integer', 'minimum': 0}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 1000},
+           'days': {'type': 'integer', 'minimum': 1, 'description': 'Only events from the last N days.'},
+           'kind': {'type': 'string', 'description': 'Filter events by exact event kind.'},
            'verify': {'type': 'boolean', 'description': 'Recompute the hash chain instead of listing.'}}),
     _tool('annotate', 'Save an attributed observation, by default as proposed. Bind it to passages with `references`; '
           'without them linking is a lexical guess.',
@@ -226,7 +231,7 @@ TOOLS = [
           {'id': {'type': 'integer'}, 'author': {'type': 'string'}}, ['id', 'author'], read_only=False),
     _tool('revoke_bridge', 'Monotonely revoke a bridge by ID (admin-only).',
           {'id': {'type': 'integer'}, 'author': {'type': 'string'}}, ['id'], read_only=False),
-    _tool('calibrate_inspect', 'Deterministically aggregate review_queue.jsonl, usage.jsonl, broken bridges, drifted '
+    _tool('calibrate_inspect', 'Deterministically aggregate telemetry.sqlite review_queue/queries, broken bridges, drifted '
           'bindings, and post-update changes into _atlas/calibrazione.md (admin-only).',
           {'since_update': {'type': 'boolean'}}, read_only=False),
     _tool('calibrate_approve', 'Approve and apply numbered calibration proposals from _atlas/calibrazione.md '
@@ -331,7 +336,9 @@ def _argv(name, a):
         case = {'case_id': a['case_id'], 'dimensions': a['dimensions']}
         return ['precedente', str(a['id']), '--case-json=' + json.dumps(case, ensure_ascii=False)]
     if name == 'events':
-        return ['eventi'] + flag('since', '--since') + flag('limit', '--limit') + (['--verify'] if a.get('verify') else [])
+        return (['eventi'] + flag('since', '--since') + flag('limit', '--limit')
+                + flag('days', '--days') + flag('kind', '--kind')
+                + (['--verify'] if a.get('verify') else []))
     if name == 'annotate':
         return (['annota', a['text']] + flag('title', '--titolo') + flag('author', '--author') + flag('status', '--status')
                 + flag('kind', '--tipo') + flag('expires', '--expires')
@@ -372,12 +379,13 @@ def _argv(name, a):
 
 
 class Server:
-    def __init__(self, index, workspace=None, stdin=None, stdout=None, role_name=None, toolset='full'):
-        from . import roles
+    def __init__(self, index, workspace=None, stdin=None, stdout=None, role_name=None, toolset='full', model=None):
+        from . import roles, telemetry
         self.index = Path(index)
         self.workspace = Path(workspace) if workspace else None
         self._role_reloader = roles.RoleReloader(self.index, role_name)
         self.toolset = normalize_toolset(toolset)
+        self.model = telemetry.resolve_model(model)
         self.session_id = 'mcp-' + uuid.uuid4().hex[:12]
         self.stdin = stdin or sys.stdin.buffer
         self.stdout = stdout or sys.stdout.buffer
@@ -553,7 +561,8 @@ class Server:
                 raise AtlasError('This server was started without --workspace; update is unavailable.')
             argv = ['aggiorna', '--workspace', str(self.workspace), '--quiet'] + role_flag + (['--verifica'] if arguments.get('verify') else [])
         else:
-            argv = _argv(name, arguments) + ['--json', '--indice', str(self.index), '--session', self.session_id] + role_flag
+            model_flag = ['--model', self.model] if self.model else []
+            argv = _argv(name, arguments) + ['--json', '--indice', str(self.index), '--session', self.session_id] + model_flag + role_flag
         captured = io.StringIO()
         try:
             with contextlib.redirect_stderr(captured):
@@ -568,6 +577,15 @@ class Server:
                 raise AtlasError('Unknown or disallowed tool: ' + str(name))
             data = self.engine(name, arguments)
         except (AtlasError, OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            from . import telemetry
+            try:
+                telemetry.record_error(
+                    self.index, command=str(name), error_kind=type(exc).__name__,
+                    message=str(exc), role=self._role_reloader.role_name or 'admin',
+                    session_id=self.session_id,
+                )
+            except (AtlasError, OSError, sqlite3.Error, ValueError):
+                pass
             return {'content': [{'type': 'text', 'text': 'Synapse KB: ' + str(exc)}], 'isError': True}
         structured = data if isinstance(data, dict) else {'records': data}
         return {'content': [{'type': 'text', 'text': json.dumps(structured, ensure_ascii=False, indent=2)}],
@@ -607,5 +625,5 @@ class Server:
                     self.send({'jsonrpc': '2.0', 'method': 'notifications/resources/updated', 'params': {'uri': uri}})
 
 
-def serve(index, workspace=None, role_name=None, toolset='full'):
-    Server(index, workspace, role_name=role_name, toolset=toolset).run()
+def serve(index, workspace=None, role_name=None, toolset='full', model=None):
+    Server(index, workspace, role_name=role_name, toolset=toolset, model=model).run()

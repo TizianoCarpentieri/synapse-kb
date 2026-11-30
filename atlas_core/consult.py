@@ -81,6 +81,7 @@ def consult(index, query, scope='root', limit=3, budget=9000, related_limit=8, g
             'conjunctive_hits': found.get('conjunctive_hits', 0),
             'outside_filter_hits': outside['elsewhere_allowed'] if outside else 0,
             'outside_locations': outside.get('top_locations', []) if outside else [],
+            'bridges': applied_bridges,
             'refs_read': refs,
         })
     data = {'query': query, 'mode': found['modalita'], 'terms': found['termini'], 'guidance': guidance,

@@ -157,6 +157,45 @@ filesystem:
   (adding `table_list`, `table_schema`, `explore`; `-62.0%`), and `full`
   exposes all tools allowed by the active role.
 
+`v0.6.0` Step 4 (`S4.1`–`S4.3`) — Minimal WAL `_atlas/telemetry.sqlite`, `bridge --lint`, glossary seeding, & `atlas eval` (see [docs/DESIGN_V06.md](docs/DESIGN_V06.md)):
+
+- **WAL `_atlas/telemetry.sqlite` & audit filters (`S4.1` / R6 — `atlas_core/telemetry.py`, `atlas_core/events.py`, `atlas_core/cli.py`, `atlas_core/client.py`, `atlas_core/mcp_server.py`):**
+  replaced `.telemetry.lock` and `O(N)` full-file JSONL rewrites with a 3-table
+  WAL SQLite store (`queries`, `errors`, `review_queue`; `journal_mode=WAL`,
+  `synchronous=NORMAL`, `busy_timeout=5000`, indexed on `ts`, `role`,
+  `session_id`) with amortized retention pruning (`PRUNE_INTERVAL = 200`) and
+  one-time idempotent auto-migration from legacy `usage.jsonl` /
+  `review_queue.jsonl`. Enforced strict opt-in write discipline (**R6**):
+  `queries` writes only when `[telemetry] enabled = true`, `errors` writes only
+  when `enabled = true` or `log_errors = true`, and opt-out / bare read-only
+  indexes create zero telemetry files (`flag` / `flag_for_review` remains
+  available writing strictly to inert `review_queue`). Added `--model` /
+  `SYNAPSE_MODEL` (plus `model=` on `SynapseClient` and `serve --model`),
+  recorded applied `bridges_json` and PII-redacted errors across CLI, MCP
+  `Server.tool()`, and `SynapseClient.call_tool()`, extended `flag --reason`
+  and MCP `FLAG_REASONS` with `wrong_answer` and `escalated`, added admin-only
+  `calibrate stats [--days 30] [--by role|model|command]`, and added read-only
+  `events [--days N] [--kind KIND]` filters (preserving the unbroken hash chain
+  and `events --verify`).
+- **`bridge --lint` & `--seed-glossary` (`S4.2` — `atlas_core/bridges.py`, `atlas_core/calibrate.py`, `atlas_core/cli.py`):**
+  added `bridge --lint` / `ponte --verifica-ponti` (and integrated its warnings
+  into `calibrate inspect` and `_atlas/calibrazione.md`), warning on
+  high-frequency single-word triggers (`df > 5%` of live passages), detecting
+  normalized phrase collisions across overlapping roles, and reporting target
+  dry-run hits. Added `calibrate inspect --seed-glossary` / `--glossario` to
+  deterministically extract explicit acronym definitions (`"Expanded Name (ACR)"`
+  and `"ACR (Expanded Name)"`) from live prose as `proposed`-only candidates
+  (never auto-confirmed).
+- **Revision-stable regression runner `atlas eval` & `--save-eval` (`S4.3` — `atlas_core/evals.py`, `atlas_core/calibrate.py`, `atlas_core/cli.py`):**
+  added `eval` / `collauda` running `WORKSPACE/evals.jsonl` in-process via
+  `SynapseClient` against structural selectors that survive node ID renumbering
+  (`expected_paths`, `expected_sections`, `expected_related_paths`,
+  `expected_table`, `forbidden_paths`, `must_contain_terms`) with `--file`,
+  `--role`, `--fail-fast`, `--json`, and non-zero exit code (`1`) on any failed
+  case. Added `calibrate approve --save-eval` / `--salva-collaudo` to append
+  deduplicated revision-stable checks from approved proposals with verified
+  query + target.
+
 ## 0.5.0 — 2026-11-26
 
 Complete multi-structure, multi-role, and offline-calibrated release implementing

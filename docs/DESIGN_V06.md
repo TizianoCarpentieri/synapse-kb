@@ -1,6 +1,6 @@
 # Synapse KB v0.6 Design Specification — Surgical Plan & `v0.7+` Reserve
 
-> **Status:** In progress — **`Step 1 (S1)`** (`S1.1`–`S1.5`), **`Step 2 (S2)`** (`graph.py` Policy `v4`), and **`Step 3 (S3)`** (`S3.1`–`S3.3`) **implemented** (branch `feat/v06-s3`); **`S4`–`S5` remain planned / not yet implemented**. Grounded in `v0.5.0` + post-release commit `94db118`, field A/B findings ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)), and direct code audits of `atlas_core/`.
+> **Status:** In progress — **`Step 1 (S1)`** (`S1.1`–`S1.5`), **`Step 2 (S2)`** (`graph.py` Policy `v4`), **`Step 3 (S3)`** (`S3.1`–`S3.3`), and **`Step 4 (S4)`** (`S4.1`–`S4.3`) **implemented** (branch `feat/v06-s4`); **`S5` remains planned / not yet implemented**. Grounded in `v0.5.0` + post-release commit `94db118`, field A/B findings ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)), and direct code audits of `atlas_core/`.
 
 ---
 
@@ -89,21 +89,18 @@ All items below were verified directly against `atlas_core/` (commit `0f56b8b`):
     - `consult` (9 tools, `8,796` schema chars, `-62.0%` vs `full`): adds `table_list`, `table_schema`, `explore`;
     - `full`: all tools allowed by the active role.
 
-### Step 4 (`S4`) — Minimal `_atlas/telemetry.sqlite` (WAL), `bridge --lint`, & `atlas eval`
+### Step 4 (`S4`) — Minimal `_atlas/telemetry.sqlite` (WAL), `bridge --lint`, & `atlas eval` *(Implemented)*
 
-1. **`_atlas/telemetry.sqlite` (WAL, 3 tables) + audit filters (`telemetry.py`, `events.py`, `cli.py`) — [R6]:**
-   - Replace `.telemetry.lock` + `O(N)` JSONL rewrites with `_atlas/telemetry.sqlite` (`journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`):
-     - `queries(id, ts, session_id, role, model, command, query_redacted, filters_json, hit_count, conjunctive_hits, outside_filter_hits, bridges_json, ms, refs_read_json)`
-     - `errors(id, ts, session_id, role, command, error_kind, message_redacted)` (PII-scrubbed)
-     - `review_queue(id, ts, session_id, role, source, friction_kind, trust, reason, topic, note, query_redacted, filters_json, cited_refs_json, metrics_json, status, resolved_by, resolved_at)`
-   - **Opt-in write discipline (R6):** `queries` and `errors` write only when `[telemetry] enabled = true` (or explicit `log_errors = true`), keeping opt-out/bare read-only indexes completely free of unexpected writes. Auto-migrate legacy `usage.jsonl` / `review_queue.jsonl` once; prune amortized every ~200 inserts.
-   - Add optional `--model` / `SYNAPSE_MODEL`, extend `flag --reason` with `wrong_answer` and `escalated`, add `calibrate stats [--days 30] [--by role|model|command]`, and extend `events [--days N] [--kind KIND]` (hash chain untouched).
-2. **`bridge --lint` & deterministic glossary seeding (`bridges.py`, `calibrate.py`):**
-   - Warn on high-frequency single-word triggers (`df > 5%`), detect collisions per role, and show dry-run hits before approval.
-   - Add `calibrate inspect --seed-glossary` to extract explicit acronym definitions (`"Expanded Name (ACR)"`) as `proposed` candidates.
-3. **Revision-stable regression runner `atlas eval` (`atlas_core/evals.py`, CLI `eval` / `collauda`):**
-   - Run `WORKSPACE/evals.jsonl` in-process via `SynapseClient` checking `expected_paths`, `expected_sections`, `expected_related_paths`, `expected_table`, `forbidden_paths`, and `must_contain_terms`.
-   - Optional `--save-eval` on `calibrate approve` to turn resolved friction into a permanent non-regression check.
+- [x] **S4.1 — `_atlas/telemetry.sqlite` (WAL, 3 tables) + audit filters (`telemetry.py`, `events.py`, `cli.py`, `client.py`, `mcp_server.py`) — [R6]:**
+  - Replaced `.telemetry.lock` + `O(N)` JSONL rewrites with `_atlas/telemetry.sqlite` (`journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`) and 3 indexed tables (`queries`, `errors`, `review_queue`) plus `PRAGMA user_version` bit flags for one-time idempotent legacy migration from `usage.jsonl` / `review_queue.jsonl` and amortized retention pruning (`PRUNE_INTERVAL = 200`).
+  - **Opt-in write discipline (R6):** `queries` writes only when `[telemetry] enabled = true`; `errors` writes only when `enabled = true` or explicit `log_errors = true` (scrubbed with `redact_text()` across CLI, MCP `Server.tool()`, and `SynapseClient.call_tool()`); opt-out and bare read-only indexes stay free of unexpected telemetry files while `flag` / `flag_for_review` remains available writing strictly to `review_queue`.
+  - Added `--model` / `SYNAPSE_MODEL` (plus `model=` on `SynapseClient` and `serve --model`), recorded applied `bridges_json`, extended `flag --reason` and MCP `FLAG_REASONS` with `wrong_answer` and `escalated`, added admin-only `calibrate stats [--days 30] [--by role|model|command]`, and extended `events [--days N] [--kind KIND]` (read-only filter; hash chain and `events --verify` intact).
+- [x] **S4.2 — `bridge --lint` & deterministic glossary seeding (`bridges.py`, `calibrate.py`, `cli.py`):**
+  - Added `bridge --lint` / `ponte --verifica-ponti` (and integrated warnings into `calibrate inspect` / `_atlas/calibrazione.md`): warns on high-frequency single-word triggers (`df > 5%` of live passages), detects normalized phrase collisions across overlapping roles, and reports target dry-run hit counts.
+  - Added `calibrate inspect --seed-glossary` / `--glossario` to deterministically extract explicit acronym definitions (`"Expanded Name (ACR)"` and `"ACR (Expanded Name)"`) from live prose caches (excluding snapshots) as `proposed`-only candidates (never auto-confirmed).
+- [x] **S4.3 — Revision-stable regression runner `atlas eval` (`atlas_core/evals.py`, CLI `eval` / `collauda`, `calibrate.py`):**
+  - Implemented `eval` / `collauda` running `WORKSPACE/evals.jsonl` in-process via `SynapseClient` (with `log_telemetry=False`) checking `expected_paths`, `expected_sections`, `expected_related_paths`, `expected_table`, `forbidden_paths`, and `must_contain_terms`, with `--file`, `--role`, `--fail-fast`, `--json`, and exit code `1` on failure.
+  - Added `--save-eval` / `--salva-collaudo` on `calibrate approve` to append deduplicated revision-stable cases from approved proposals with verified query + target.
 
 ### Step 5 (`S5`) — `synapse-architect` Skill & Round 3 MCP A/B Benchmark
 

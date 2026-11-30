@@ -1,27 +1,33 @@
-"""Opt-in PII-redacted usage telemetry (`_atlas/usage.jsonl`) and hardened review queue (`_atlas/review_queue.jsonl`).
+"""Opt-in PII-redacted usage/error telemetry and hardened review queue (`_atlas/telemetry.sqlite`).
 
-Design invariants (docs/DESIGN_V05.md §3.2 & docs/CONTRACT.md):
-- Usage logging is opt-in via `[telemetry] enabled = true` in `atlas.toml`,
-  bounded by max entries, max days, and max MiB. Bare indexes default to off.
-- Source text is NEVER stored in usage logs or review flags.
-- Deterministic PII scrubbing masks emails, IBANs, tax IDs (Codice Fiscale,
-  VAT, SSN), phone numbers, long numeric IDs, and high-cardinality tabular key
-  filter values before writing to disk.
-- `_atlas/review_queue.jsonl` is strictly inert: appending to it never alters
-  retrieval, guides, bridges, roles, notes, or `atlas.sqlite`.
-- `flag_for_review` / `flag` works even when `usage.jsonl` is disabled, applies
-  rate limits to `readonly` / external sessions, and tags `readonly` entries
-  with `trust = "untrusted_external"`.
+Design invariants (docs/DESIGN_V05.md §3.2, docs/DESIGN_V06.md §3 S4.1, Constraint R6):
+- Uses a minimal WAL-mode SQLite database (`_atlas/telemetry.sqlite`) with 3 indexed
+  tables (`queries`, `errors`, `review_queue`), eliminating `.telemetry.lock` and
+  `O(N)` full-file JSONL rewrites.
+- Strict opt-in write discipline (Constraint R6):
+  * `queries` writes ONLY when `[telemetry] enabled = true` in `atlas.toml`.
+  * `errors` writes ONLY when `[telemetry] enabled = true` OR `log_errors = true`.
+  * Read-only consultations on opt-out or bare indexes never create or write
+    `telemetry.sqlite`.
+  * `flag` / `flag_for_review` remains available even when usage telemetry is off,
+    writing strictly to the inert `review_queue` table with rate limits and
+    `trust = "untrusted_external"` for `readonly` roles.
+- Legacy `_atlas/usage.jsonl` and `_atlas/review_queue.jsonl` files from v0.5 are
+  auto-migrated idempotently once into `telemetry.sqlite`.
+- Source text is NEVER stored in usage logs, error logs, or review flags; deterministic
+  PII scrubbing masks emails, IBANs, tax IDs, phone numbers, long numeric IDs, and
+  high-cardinality tabular key values before writing to disk.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import time
 import tomllib
 
@@ -34,11 +40,14 @@ FLAG_REASONS = (
     'ambiguous_scope',
     'outdated_source',
     'possible_error',
+    'wrong_answer',
+    'escalated',
     'other',
 )
 
 DEFAULT_CONFIG = {
     'enabled': False,
+    'log_errors': False,
     'max_entries': 10000,
     'max_days': 90,
     'max_mib': 10.0,
@@ -46,6 +55,72 @@ DEFAULT_CONFIG = {
     'flag_max_per_hour': 20,
     'session_window_seconds': 900,
 }
+
+# Bit flags stored in `PRAGMA user_version` (avoids a 4th metadata table).
+_UV_SCHEMA = 1
+_UV_MIGRATED_USAGE = 2
+_UV_MIGRATED_QUEUE = 4
+
+PRUNE_INTERVAL = 200
+_SEARCH_COMMANDS = frozenset({'consult', 'search', 'table_query', 'table_count'})
+
+TELEMETRY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS queries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  command TEXT NOT NULL,
+  query_redacted TEXT NOT NULL DEFAULT '',
+  filters_json TEXT NOT NULL DEFAULT '{}',
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  conjunctive_hits INTEGER NOT NULL DEFAULT 0,
+  outside_filter_hits INTEGER NOT NULL DEFAULT 0,
+  bridges_json TEXT NOT NULL DEFAULT '[]',
+  ms REAL NOT NULL DEFAULT 0.0,
+  refs_read_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS queries_ts ON queries(ts);
+CREATE INDEX IF NOT EXISTS queries_role ON queries(role, ts);
+CREATE INDEX IF NOT EXISTS queries_session ON queries(session_id, role);
+
+CREATE TABLE IF NOT EXISTS errors (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  command TEXT NOT NULL,
+  error_kind TEXT NOT NULL,
+  message_redacted TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS errors_ts ON errors(ts);
+CREATE INDEX IF NOT EXISTS errors_role ON errors(role, ts);
+CREATE INDEX IF NOT EXISTS errors_session ON errors(session_id);
+
+CREATE TABLE IF NOT EXISTS review_queue (
+  id TEXT PRIMARY KEY,
+  ts TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'manual_flag',
+  friction_kind TEXT NOT NULL DEFAULT '',
+  trust TEXT NOT NULL DEFAULT 'owner_admin',
+  reason TEXT NOT NULL DEFAULT 'other',
+  topic TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  query_redacted TEXT NOT NULL DEFAULT '',
+  filters_json TEXT NOT NULL DEFAULT '{}',
+  cited_refs_json TEXT NOT NULL DEFAULT '[]',
+  metrics_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'open',
+  resolved_by TEXT,
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS review_queue_ts ON review_queue(ts);
+CREATE INDEX IF NOT EXISTS review_queue_role ON review_queue(role, status, ts);
+CREATE INDEX IF NOT EXISTS review_queue_session ON review_queue(session_id, role);
+"""
 
 # Deterministic PII regex patterns (ordered most-specific first)
 _EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
@@ -64,6 +139,14 @@ MAX_NOTE_CHARS = 800
 MAX_REFS = 20
 
 
+class _ClosingConnection(sqlite3.Connection):
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -72,12 +155,28 @@ def _iso(dt: datetime | None = None) -> str:
     return (dt or _now()).isoformat(timespec='seconds')
 
 
-def _parse_iso(ts: str) -> datetime | None:
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
     try:
-        dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+        dt = datetime.fromisoformat(str(ts).replace('Z', '+00:00'))
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except (ValueError, TypeError):
         return None
+
+
+def _json_dumps(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+
+
+def _json_loads(raw: str | None, default):
+    if not raw:
+        return default
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, type(default)) else default
+    except (ValueError, TypeError):
+        return default
 
 
 def load_config(index: Path) -> dict:
@@ -95,6 +194,8 @@ def load_config(index: Path) -> dict:
         return cfg
     if 'enabled' in sec:
         cfg['enabled'] = bool(sec['enabled'])
+    if 'log_errors' in sec:
+        cfg['log_errors'] = bool(sec['log_errors'])
     if 'max_entries' in sec:
         cfg['max_entries'] = max(10, int(sec['max_entries']))
     if 'max_days' in sec:
@@ -123,31 +224,21 @@ def resolve_session_id(explicit: str | None = None, role_name: str | None = None
     return f'cli-{rtag}-{bucket}'
 
 
-@contextmanager
-def _telemetry_lock(index: Path, wait: float = 5.0):
-    """Lightweight OS file lock dedicated to telemetry/review JSONL files."""
-    index = Path(index)
-    index.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + wait
-    with (index / '.telemetry.lock').open('a+b') as handle:
-        if handle.tell() == 0:
-            handle.write(b'0')
-            handle.flush()
-        while True:
-            handle.seek(0)
-            try:
-                if os.name == 'nt':
-                    import msvcrt
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if time.monotonic() >= deadline:
-                    raise AtlasError('Telemetry log lock busy; retry shortly.') from exc
-                time.sleep(0.03)
-        yield
+def resolve_model(explicit: str | None = None) -> str:
+    """Resolve optional model identifier from explicit arg or `SYNAPSE_MODEL`."""
+    raw = (explicit if explicit is not None else os.environ.get('SYNAPSE_MODEL') or '').strip()
+    if not raw:
+        return ''
+    return re.sub(r'[^A-Za-z0-9_.:/@-]', '_', raw)[:80]
+
+
+def _role_meta(role) -> tuple[str, bool]:
+    if role is None:
+        return 'admin', False
+    if isinstance(role, str):
+        r = role.strip()
+        return (r or 'admin'), False
+    return str(getattr(role, 'name', None) or 'admin'), bool(getattr(role, 'is_readonly', False))
 
 
 def _mask_iban(m: re.Match) -> str:
@@ -240,12 +331,22 @@ def redact_filters(index: Path, *, scope: str | None = None, table: str | None =
     return out
 
 
+def telemetry_path(index: Path) -> Path:
+    return Path(index) / 'telemetry.sqlite'
+
+
 def usage_path(index: Path) -> Path:
+    """Legacy v0.5 JSONL path (auto-migrated once into `_atlas/telemetry.sqlite`)."""
     return Path(index) / 'usage.jsonl'
 
 
 def queue_path(index: Path) -> Path:
+    """Legacy v0.5 JSONL path (auto-migrated once into `_atlas/telemetry.sqlite`)."""
     return Path(index) / 'review_queue.jsonl'
+
+
+def has_telemetry_db(index: Path) -> bool:
+    return telemetry_path(index).is_file()
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -265,66 +366,304 @@ def _read_jsonl(path: Path) -> list[dict]:
     return out
 
 
-def _write_jsonl_atomic(path: Path, records: list[dict]):
-    tmp = path.with_suffix('.jsonl.tmp')
-    body = ''.join(json.dumps(r, ensure_ascii=False, separators=(',', ':')) + '\n' for r in records)
-    tmp.write_text(body, encoding='utf-8')
-    tmp.replace(path)
+def _fold_legacy_queue(raw: list[dict]) -> list[dict]:
+    items = {}
+    order = []
+    for rec in raw:
+        rtype = rec.get('type', 'flag')
+        if rtype == 'resolution':
+            tid = rec.get('target_id')
+            if tid in items:
+                items[tid]['status'] = rec.get('status', 'resolved')
+                items[tid]['resolved_by'] = rec.get('author')
+                items[tid]['resolved_at'] = rec.get('ts')
+        else:
+            iid = rec.get('id')
+            if iid:
+                copy = dict(rec)
+                copy.setdefault('status', 'open')
+                if iid not in items:
+                    order.append(iid)
+                items[iid] = copy
+    return [items[iid] for iid in order]
 
 
-def _prune_usage(records: list[dict], cfg: dict, now_dt: datetime) -> list[dict]:
-    cutoff = now_dt - timedelta(days=cfg['max_days'])
-    kept = []
-    for r in records:
-        dt = _parse_iso(r.get('ts', ''))
-        if dt is None or dt >= cutoff:
-            kept.append(r)
-    if len(kept) > cfg['max_entries']:
-        kept = kept[-cfg['max_entries']:]
-    max_bytes = int(cfg['max_mib'] * 1024 * 1024)
-    if kept:
-        encoded = [len((json.dumps(r, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')) for r in kept]
-        total = sum(encoded)
-        idx = 0
-        while total > max_bytes and idx < len(kept) - 1:
-            total -= encoded[idx]
-            idx += 1
-        if idx:
-            kept = kept[idx:]
-    return kept
+def _normalize_bridges(bridges_used) -> list:
+    out = []
+    for b in bridges_used or ():
+        if isinstance(b, dict):
+            item = {}
+            if 'id' in b:
+                item['id'] = b['id']
+            if 'via' in b:
+                item['via'] = str(b['via'])[:40]
+            elif 'id' in b:
+                item['via'] = f'bridge #{b["id"]}'
+            if item:
+                out.append(item)
+        elif b is not None and str(b).strip():
+            out.append(str(b).strip()[:40])
+    return out[:20]
+
+
+def _begin_immediate(db: sqlite3.Connection, retries: int = 8):
+    for attempt in range(retries):
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            return
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if ('locked' in msg or 'busy' in msg) and attempt + 1 < retries:
+                time.sleep(0.02 * (attempt + 1))
+                continue
+            raise
+
+
+def _init_and_migrate_db(db: sqlite3.Connection, index: Path):
+    """Ensure 3-table schema exists and auto-migrate legacy JSONL files once (idempotently)."""
+    uv = db.execute('PRAGMA user_version').fetchone()[0]
+    ufile = usage_path(index)
+    qfile = queue_path(index)
+    need_schema = (uv & _UV_SCHEMA) == 0
+    need_usage = (uv & _UV_MIGRATED_USAGE) == 0 and ufile.is_file()
+    need_queue = (uv & _UV_MIGRATED_QUEUE) == 0 and qfile.is_file()
+    if not (need_schema or need_usage or need_queue):
+        return
+
+    if need_schema:
+        # Execute DDL statements inside a single transaction to avoid concurrent DDL races.
+        _begin_immediate(db)
+        try:
+            uv = db.execute('PRAGMA user_version').fetchone()[0]
+            if (uv & _UV_SCHEMA) == 0:
+                for stmt in TELEMETRY_SCHEMA.split(';'):
+                    s = stmt.strip()
+                    if s:
+                        db.execute(s)
+                uv |= _UV_SCHEMA
+                db.execute(f'PRAGMA user_version = {uv}')
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+
+    need_usage = (uv & _UV_MIGRATED_USAGE) == 0 and ufile.is_file()
+    need_queue = (uv & _UV_MIGRATED_QUEUE) == 0 and qfile.is_file()
+    if not (need_usage or need_queue):
+        return
+
+    _begin_immediate(db)
+    try:
+        uv = db.execute('PRAGMA user_version').fetchone()[0]
+        if (uv & _UV_MIGRATED_USAGE) == 0 and ufile.is_file():
+            for r in _read_jsonl(ufile):
+                ts = str(r.get('ts') or _iso())
+                db.execute(
+                    'INSERT INTO queries(ts, session_id, role, model, command, query_redacted, '
+                    'filters_json, hit_count, conjunctive_hits, outside_filter_hits, bridges_json, ms, refs_read_json) '
+                    'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (
+                        ts,
+                        str(r.get('session_id') or 'legacy')[:64],
+                        str(r.get('role') or 'admin')[:64],
+                        str(r.get('model') or '')[:80],
+                        str(r.get('command') or 'search')[:40],
+                        str(r.get('query_redacted') or '')[:MAX_QUERY_CHARS],
+                        _json_dumps(r.get('filters_redacted') if isinstance(r.get('filters_redacted'), dict) else {}),
+                        int(r.get('hit_count') or 0),
+                        int(r.get('conjunctive_hits') or 0),
+                        int(r.get('outside_filter_hits') or 0),
+                        _json_dumps(_normalize_bridges(r.get('bridges'))),
+                        round(float(r.get('ms') or 0.0), 2),
+                        _json_dumps(list(r.get('refs_read') or ())[:MAX_REFS]),
+                    ),
+                )
+            uv |= _UV_MIGRATED_USAGE
+        if (uv & _UV_MIGRATED_QUEUE) == 0 and qfile.is_file():
+            for it in _fold_legacy_queue(_read_jsonl(qfile)):
+                db.execute(
+                    'INSERT OR IGNORE INTO review_queue(id, ts, session_id, role, source, friction_kind, trust, '
+                    'reason, topic, note, query_redacted, filters_json, cited_refs_json, metrics_json, status, '
+                    'resolved_by, resolved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (
+                        str(it['id']),
+                        str(it.get('ts') or _iso()),
+                        str(it.get('session_id') or 'legacy')[:64],
+                        str(it.get('role') or 'admin')[:64],
+                        str(it.get('source') or 'manual_flag')[:40],
+                        str(it.get('friction_kind') or '')[:40],
+                        str(it.get('trust') or 'owner_admin')[:40],
+                        str(it.get('reason') or 'other')[:40],
+                        str(it.get('topic') or '')[:MAX_TOPIC_CHARS],
+                        str(it.get('note') or '')[:MAX_NOTE_CHARS],
+                        str(it.get('query_redacted') or '')[:MAX_QUERY_CHARS],
+                        _json_dumps(it.get('filters_redacted') if isinstance(it.get('filters_redacted'), dict) else {}),
+                        _json_dumps(list(it.get('cited_refs') or ())[:MAX_REFS]),
+                        _json_dumps(it.get('metrics') if isinstance(it.get('metrics'), dict) else {}),
+                        str(it.get('status') or 'open')[:20],
+                        it.get('resolved_by'),
+                        it.get('resolved_at'),
+                    ),
+                )
+            uv |= _UV_MIGRATED_QUEUE
+        db.execute(f'PRAGMA user_version = {uv}')
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def connect_telemetry(index: Path, *, write: bool = False) -> sqlite3.Connection:
+    """Open `_atlas/telemetry.sqlite` (WAL, NORMAL sync, 5s busy timeout).
+
+    When `write=False`, never creates the file on disk (Constraint R6).
+    """
+    index = Path(index)
+    path = telemetry_path(index).resolve()
+    if not write:
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+        db = sqlite3.connect(f'file:{path.as_posix()}?mode=ro', uri=True, timeout=5.0, factory=_ClosingConnection)
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA busy_timeout=5000')
+        return db
+
+    index.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=10.0, isolation_level=None, factory=_ClosingConnection)
+    db.row_factory = sqlite3.Row
+    db.execute('PRAGMA busy_timeout=5000')
+    for attempt in range(5):
+        try:
+            db.execute('PRAGMA journal_mode=WAL')
+            break
+        except sqlite3.OperationalError as exc:
+            if ('locked' in str(exc).lower() or 'busy' in str(exc).lower()) and attempt < 4:
+                time.sleep(0.02 * (attempt + 1))
+                continue
+            break
+    try:
+        db.execute('PRAGMA synchronous=NORMAL')
+    except sqlite3.OperationalError:
+        pass
+    _init_and_migrate_db(db, index)
+    return db
+
+
+def migrate_legacy(index: Path) -> bool:
+    """One-time idempotent migration of legacy v0.5 JSONL files into `telemetry.sqlite`.
+
+    Does nothing (and creates no file) if neither legacy JSONL file exists (Constraint R6).
+    """
+    index = Path(index)
+    if not usage_path(index).is_file() and not queue_path(index).is_file():
+        return False
+    try:
+        with connect_telemetry(index, write=True):
+            return True
+    except (sqlite3.Error, OSError):
+        return False
+
+
+def _maybe_migrate_for_read(index: Path) -> bool:
+    """Auto-migrate legacy JSONL files if present and not yet imported; never creates DB otherwise."""
+    index = Path(index)
+    has_u = usage_path(index).is_file()
+    has_q = queue_path(index).is_file()
+    if not (has_u or has_q):
+        return False
+    if has_telemetry_db(index):
+        try:
+            with connect_telemetry(index, write=False) as db:
+                uv = db.execute('PRAGMA user_version').fetchone()[0]
+            if (not has_u or (uv & _UV_MIGRATED_USAGE)) and (not has_q or (uv & _UV_MIGRATED_QUEUE)):
+                return False
+        except (sqlite3.Error, OSError):
+            return False
+    return migrate_legacy(index)
+
+
+def _prune_table_unlocked(db: sqlite3.Connection, table: str, cfg: dict, now_dt: datetime, index: Path | None = None):
+    cutoff = (now_dt - timedelta(days=cfg['max_days'])).strftime('%Y-%m-%dT%H:%M:%S')
+    db.execute(f'DELETE FROM {table} WHERE substr(ts,1,19) < ?', (cutoff,))
+    max_entries = int(cfg['max_entries'])
+    cnt = db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+    if cnt > max_entries:
+        excess = cnt - max_entries
+        db.execute(
+            f'DELETE FROM {table} WHERE id IN (SELECT id FROM {table} ORDER BY id ASC LIMIT ?)',
+            (excess,),
+        )
+        cnt = max_entries
+    if index is not None and cnt > 10:
+        max_bytes = int(cfg['max_mib'] * 1024 * 1024)
+        try:
+            sz = telemetry_path(index).stat().st_size
+        except OSError:
+            sz = 0
+        if sz > max_bytes:
+            trim = max(1, cnt // 5)
+            db.execute(
+                f'DELETE FROM {table} WHERE id IN (SELECT id FROM {table} ORDER BY id ASC LIMIT ?)',
+                (trim,),
+            )
+
+
+def _should_prune(last_id: int, cfg: dict) -> bool:
+    if cfg['max_entries'] <= PRUNE_INTERVAL:
+        return True
+    return last_id > 0 and (last_id % PRUNE_INTERVAL == 0)
 
 
 def _make_queue_id(seed_parts: list) -> str:
-    h = hashlib.sha256(json.dumps(seed_parts, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()[:10]
+    h = hashlib.sha256(_json_dumps(seed_parts).encode('utf-8')).hexdigest()[:10]
     return f'rq-{h}'
 
 
-def _append_queue_unlocked(index: Path, entry: dict) -> dict:
-    qfile = queue_path(index)
-    with qfile.open('a', encoding='utf-8') as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False, separators=(',', ':')) + '\n')
-    return entry
+def _insert_queue_unlocked(db: sqlite3.Connection, entry: dict):
+    db.execute(
+        'INSERT OR IGNORE INTO review_queue(id, ts, session_id, role, source, friction_kind, trust, '
+        'reason, topic, note, query_redacted, filters_json, cited_refs_json, metrics_json, status, '
+        'resolved_by, resolved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (
+            entry['id'],
+            entry['ts'],
+            entry['session_id'],
+            entry['role'],
+            entry.get('source', 'manual_flag'),
+            entry.get('friction_kind', ''),
+            entry.get('trust', 'owner_admin'),
+            entry.get('reason', 'other'),
+            entry.get('topic', ''),
+            entry.get('note', ''),
+            entry.get('query_redacted', ''),
+            _json_dumps(entry.get('filters_redacted') or {}),
+            _json_dumps(entry.get('cited_refs') or []),
+            _json_dumps(entry.get('metrics') or {}),
+            entry.get('status', 'open'),
+            entry.get('resolved_by'),
+            entry.get('resolved_at'),
+        ),
+    )
 
 
-def _evaluate_friction_unlocked(index: Path, recent_usage: list[dict], current: dict,
+def _evaluate_friction_unlocked(db: sqlite3.Connection, current: dict,
                                 role_readonly: bool, outside_locations: list | None = None) -> list[dict]:
-    """Detect mechanical friction triggers from session usage and append inert queue items."""
+    """Detect mechanical friction triggers from indexed session rows and insert inert queue items."""
     sid = current['session_id']
     role_name = current['role']
     trust = 'untrusted_external' if role_readonly else 'owner_admin'
-    session_rows = [
-        r for r in recent_usage
-        if r.get('session_id') == sid and r.get('role') == role_name
-    ]
-    existing_items = read_review_queue(index, include_closed=False)
-    existing_keys = {
-        (it.get('session_id'), it.get('friction_kind'), it.get('query_redacted', ''))
-        for it in existing_items if it.get('source') == 'friction'
-    }
-    existing_session_kinds = {
-        (it.get('session_id'), it.get('friction_kind'))
-        for it in existing_items if it.get('source') == 'friction'
-    }
+
+    session_rows = db.execute(
+        'SELECT command, query_redacted, hit_count FROM queries WHERE session_id=? AND role=? ORDER BY id',
+        (sid, role_name),
+    ).fetchall()
+    existing_rows = db.execute(
+        "SELECT friction_kind, query_redacted FROM review_queue "
+        "WHERE session_id=? AND role=? AND source='friction' AND status='open'",
+        (sid, role_name),
+    ).fetchall()
+    existing_keys = {(sid, r['friction_kind'], r['query_redacted']) for r in existing_rows}
+    existing_session_kinds = {(sid, r['friction_kind']) for r in existing_rows}
 
     added = []
 
@@ -353,14 +692,13 @@ def _evaluate_friction_unlocked(index: Path, recent_usage: list[dict], current: 
                 },
                 'status': 'open',
             }
-            _append_queue_unlocked(index, entry)
+            _insert_queue_unlocked(db, entry)
             added.append(entry)
 
     # Trigger 2: >= 2 zero-hit queries in the same session
-    search_cmds = {'consult', 'search', 'table_query', 'table_count'}
-    zero_rows = [r for r in session_rows if r.get('command') in search_cmds and r.get('hit_count', 0) == 0]
+    zero_rows = [r for r in session_rows if r['command'] in _SEARCH_COMMANDS and r['hit_count'] == 0]
     if len(zero_rows) >= 2 and (sid, 'zero_hit_streak') not in existing_session_kinds:
-        queries = list(dict.fromkeys(r.get('query_redacted', '') for r in zero_rows if r.get('query_redacted')))
+        queries = list(dict.fromkeys(r['query_redacted'] for r in zero_rows if r['query_redacted']))
         entry = {
             'id': _make_queue_id([current['ts'], sid, 'zero_hit_streak', len(zero_rows)]),
             'type': 'flag',
@@ -379,13 +717,13 @@ def _evaluate_friction_unlocked(index: Path, recent_usage: list[dict], current: 
             'metrics': {'zero_hits': len(zero_rows), 'queries': queries[:6]},
             'status': 'open',
         }
-        _append_queue_unlocked(index, entry)
+        _insert_queue_unlocked(db, entry)
         added.append(entry)
 
     # Trigger 3: >= 6 reformulations in the same session
     distinct_queries = list(dict.fromkeys(
-        r.get('query_redacted', '') for r in session_rows
-        if r.get('command') in search_cmds and r.get('query_redacted')
+        r['query_redacted'] for r in session_rows
+        if r['command'] in _SEARCH_COMMANDS and r['query_redacted']
     ))
     if len(distinct_queries) >= 6 and (sid, 'reformulations') not in existing_session_kinds:
         entry = {
@@ -406,56 +744,126 @@ def _evaluate_friction_unlocked(index: Path, recent_usage: list[dict], current: 
             'metrics': {'reformulations': len(distinct_queries), 'queries': distinct_queries[-8:]},
             'status': 'open',
         }
-        _append_queue_unlocked(index, entry)
+        _insert_queue_unlocked(db, entry)
         added.append(entry)
 
     return added
 
 
 def record_usage(index: Path, *, command: str, role=None, session_id: str | None = None,
-                 query: str = '', filters: dict | None = None, hit_count: int = 0,
-                 conjunctive_hits: int = 0, outside_filter_hits: int = 0,
-                 outside_locations: list | None = None, ms: float = 0.0,
+                 model: str | None = None, query: str = '', filters: dict | None = None,
+                 hit_count: int = 0, conjunctive_hits: int = 0, outside_filter_hits: int = 0,
+                 outside_locations: list | None = None, bridges=None, ms: float = 0.0,
                  refs_read: list[str] | None = None) -> dict | None:
-    """Append one PII-redacted record to `_atlas/usage.jsonl` if opted-in via `atlas.toml`."""
+    """Append one PII-redacted record to `telemetry.sqlite:queries` ONLY if opted-in (R6)."""
     cfg = load_config(index)
     if not cfg['enabled']:
         return None
     now_dt = _now()
-    role_name = role.name if role is not None else 'admin'
-    role_readonly = bool(role is not None and role.is_readonly)
+    role_name, role_readonly = _role_meta(role)
     sid = resolve_session_id(session_id, role_name, cfg['session_window_seconds'])
+    model_str = resolve_model(model)
+    bridges_norm = _normalize_bridges(bridges)
+    refs_clean = [str(r)[:64] for r in (refs_read or ())][:MAX_REFS]
     entry = {
         'ts': _iso(now_dt),
         'session_id': sid,
         'role': role_name,
-        'command': command,
+        'model': model_str,
+        'command': str(command)[:40],
         'query_redacted': redact_text(query, MAX_QUERY_CHARS),
         'filters_redacted': filters or {},
         'hit_count': int(hit_count),
         'conjunctive_hits': int(conjunctive_hits),
         'outside_filter_hits': int(outside_filter_hits),
+        'bridges': bridges_norm,
         'ms': round(float(ms), 2),
-        'refs_read': [str(r)[:64] for r in (refs_read or ())][:MAX_REFS],
+        'refs_read': refs_clean,
     }
-    ufile = usage_path(index)
-    with _telemetry_lock(index):
-        existing = _read_jsonl(ufile)
-        existing.append(entry)
-        pruned = _prune_usage(existing, cfg, now_dt)
-        if len(pruned) != len(existing) or not ufile.is_file():
-            _write_jsonl_atomic(ufile, pruned)
-        else:
-            with ufile.open('a', encoding='utf-8') as fh:
-                fh.write(json.dumps(entry, ensure_ascii=False, separators=(',', ':')) + '\n')
-        _evaluate_friction_unlocked(index, pruned, entry, role_readonly, outside_locations=outside_locations)
+    with connect_telemetry(index, write=True) as db:
+        _begin_immediate(db)
+        try:
+            cur = db.execute(
+                'INSERT INTO queries(ts, session_id, role, model, command, query_redacted, '
+                'filters_json, hit_count, conjunctive_hits, outside_filter_hits, bridges_json, ms, refs_read_json) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    entry['ts'],
+                    entry['session_id'],
+                    entry['role'],
+                    entry['model'],
+                    entry['command'],
+                    entry['query_redacted'],
+                    _json_dumps(entry['filters_redacted']),
+                    entry['hit_count'],
+                    entry['conjunctive_hits'],
+                    entry['outside_filter_hits'],
+                    _json_dumps(entry['bridges']),
+                    entry['ms'],
+                    _json_dumps(entry['refs_read']),
+                ),
+            )
+            last_id = int(cur.lastrowid or 0)
+            entry['id'] = last_id
+            _evaluate_friction_unlocked(db, entry, role_readonly, outside_locations=outside_locations)
+            if _should_prune(last_id, cfg):
+                _prune_table_unlocked(db, 'queries', cfg, now_dt, index=index)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return entry
+
+
+def record_error(index: Path, *, command: str, error_kind: str, message: str = '',
+                 role=None, session_id: str | None = None) -> dict | None:
+    """Append one PII-redacted error to `telemetry.sqlite:errors` ONLY if enabled or log_errors (R6)."""
+    cfg = load_config(index)
+    if not (cfg['enabled'] or cfg['log_errors']):
+        return None
+    now_dt = _now()
+    role_name, _ = _role_meta(role)
+    sid = resolve_session_id(session_id, role_name, cfg['session_window_seconds'])
+    ek = re.sub(r'[^A-Za-z0-9_.-]', '_', str(error_kind or 'Error').strip())[:80] or 'Error'
+    msg_redacted = redact_text(message, MAX_NOTE_CHARS)
+    entry = {
+        'ts': _iso(now_dt),
+        'session_id': sid,
+        'role': role_name,
+        'command': str(command or 'unknown')[:40],
+        'error_kind': ek,
+        'message_redacted': msg_redacted,
+    }
+    with connect_telemetry(index, write=True) as db:
+        _begin_immediate(db)
+        try:
+            cur = db.execute(
+                'INSERT INTO errors(ts, session_id, role, command, error_kind, message_redacted) '
+                'VALUES(?,?,?,?,?,?)',
+                (
+                    entry['ts'],
+                    entry['session_id'],
+                    entry['role'],
+                    entry['command'],
+                    entry['error_kind'],
+                    entry['message_redacted'],
+                ),
+            )
+            last_id = int(cur.lastrowid or 0)
+            entry['id'] = last_id
+            if _should_prune(last_id, cfg):
+                _prune_table_unlocked(db, 'errors', cfg, now_dt, index=index)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
     return entry
 
 
 def add_flag(index: Path, *, reason: str, topic: str, note: str = '', query: str = '',
              cited_refs=(), role=None, session_id: str | None = None,
              source: str = 'manual_flag') -> dict:
-    """Append a bounded, redacted review flag to inert `_atlas/review_queue.jsonl`.
+    """Append a bounded, redacted review flag to inert `telemetry.sqlite:review_queue`.
 
     Works even when `[telemetry].enabled` is false (or on a bare index).
     Applies rate limits for `readonly` roles and `flag_for_review`, and tags
@@ -473,46 +881,54 @@ def add_flag(index: Path, *, reason: str, topic: str, note: str = '', query: str
 
     cfg = load_config(index)
     now_dt = _now()
-    role_name = role.name if role is not None else 'admin'
-    role_readonly = bool(role is not None and role.is_readonly)
+    role_name, role_readonly = _role_meta(role)
     sid = resolve_session_id(session_id, role_name, cfg['session_window_seconds'])
     trust = 'untrusted_external' if role_readonly else 'owner_admin'
 
-    with _telemetry_lock(index):
-        if role_readonly or source == 'flag_for_review':
-            records = _read_jsonl(queue_path(index))
-            hour_cutoff = now_dt - timedelta(hours=1)
-            flags_only = [r for r in records if r.get('type', 'flag') == 'flag' and r.get('source') != 'friction']
-            in_session = sum(1 for r in flags_only if r.get('session_id') == sid and r.get('role') == role_name)
-            in_hour = sum(
-                1 for r in flags_only
-                if r.get('role') == role_name and (_parse_iso(r.get('ts', '')) or now_dt) >= hour_cutoff
-            )
-            if in_session >= cfg['flag_max_per_session']:
-                raise AtlasError(
-                    f'Review flag rate limit reached ({cfg["flag_max_per_session"]} per session for role "{role_name}").'
-                )
-            if in_hour >= cfg['flag_max_per_hour']:
-                raise AtlasError(
-                    f'Review flag rate limit reached ({cfg["flag_max_per_hour"]} per hour for role "{role_name}").'
-                )
-        entry = {
-            'id': _make_queue_id([_iso(now_dt), sid, role_name, source, reason, topic_clean, time.time_ns()]),
-            'type': 'flag',
-            'ts': _iso(now_dt),
-            'session_id': sid,
-            'role': role_name,
-            'source': source,
-            'trust': trust,
-            'reason': reason,
-            'topic': topic_clean,
-            'note': note_clean,
-            'query_redacted': query_clean or topic_clean,
-            'filters_redacted': {},
-            'cited_refs': refs_clean,
-            'status': 'open',
-        }
-        _append_queue_unlocked(index, entry)
+    with connect_telemetry(index, write=True) as db:
+        _begin_immediate(db)
+        try:
+            if role_readonly or source == 'flag_for_review':
+                hour_cutoff = _iso(now_dt - timedelta(hours=1))
+                in_session = db.execute(
+                    "SELECT COUNT(*) FROM review_queue WHERE session_id=? AND role=? AND source != 'friction'",
+                    (sid, role_name),
+                ).fetchone()[0]
+                in_hour = db.execute(
+                    "SELECT COUNT(*) FROM review_queue WHERE role=? AND source != 'friction' AND ts >= ?",
+                    (role_name, hour_cutoff),
+                ).fetchone()[0]
+                if in_session >= cfg['flag_max_per_session']:
+                    raise AtlasError(
+                        f'Review flag rate limit reached ({cfg["flag_max_per_session"]} per session for role "{role_name}").'
+                    )
+                if in_hour >= cfg['flag_max_per_hour']:
+                    raise AtlasError(
+                        f'Review flag rate limit reached ({cfg["flag_max_per_hour"]} per hour for role "{role_name}").'
+                    )
+            entry = {
+                'id': _make_queue_id([_iso(now_dt), sid, role_name, source, reason, topic_clean, time.time_ns()]),
+                'type': 'flag',
+                'ts': _iso(now_dt),
+                'session_id': sid,
+                'role': role_name,
+                'source': source,
+                'friction_kind': '',
+                'trust': trust,
+                'reason': reason,
+                'topic': topic_clean,
+                'note': note_clean,
+                'query_redacted': query_clean or topic_clean,
+                'filters_redacted': {},
+                'cited_refs': refs_clean,
+                'metrics': {},
+                'status': 'open',
+            }
+            _insert_queue_unlocked(db, entry)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
     return {
         'id': entry['id'],
         'ts': entry['ts'],
@@ -521,48 +937,114 @@ def add_flag(index: Path, *, reason: str, topic: str, note: str = '', query: str
         'reason': entry['reason'],
         'topic': entry['topic'],
         'status': 'queued',
-        'notice': 'Recorded in inert review_queue.jsonl for administrator review; workspace state unchanged.',
+        'notice': 'Recorded in inert review_queue (telemetry.sqlite) for administrator review; workspace state unchanged.',
     }
 
 
+def _row_to_usage(r: sqlite3.Row) -> dict:
+    return {
+        'id': r['id'],
+        'ts': r['ts'],
+        'session_id': r['session_id'],
+        'role': r['role'],
+        'model': r['model'],
+        'command': r['command'],
+        'query_redacted': r['query_redacted'],
+        'filters_redacted': _json_loads(r['filters_json'], {}),
+        'hit_count': r['hit_count'],
+        'conjunctive_hits': r['conjunctive_hits'],
+        'outside_filter_hits': r['outside_filter_hits'],
+        'bridges': _json_loads(r['bridges_json'], []),
+        'ms': r['ms'],
+        'refs_read': _json_loads(r['refs_read_json'], []),
+    }
+
+
+def _row_to_queue(r: sqlite3.Row) -> dict:
+    out = {
+        'id': r['id'],
+        'type': 'flag',
+        'ts': r['ts'],
+        'session_id': r['session_id'],
+        'role': r['role'],
+        'source': r['source'],
+        'trust': r['trust'],
+        'reason': r['reason'],
+        'topic': r['topic'],
+        'note': r['note'],
+        'query_redacted': r['query_redacted'],
+        'filters_redacted': _json_loads(r['filters_json'], {}),
+        'cited_refs': _json_loads(r['cited_refs_json'], []),
+        'metrics': _json_loads(r['metrics_json'], {}),
+        'status': r['status'],
+    }
+    if r['friction_kind']:
+        out['friction_kind'] = r['friction_kind']
+    if r['resolved_by'] is not None:
+        out['resolved_by'] = r['resolved_by']
+    if r['resolved_at'] is not None:
+        out['resolved_at'] = r['resolved_at']
+    return out
+
+
 def read_usage(index: Path, since_ts: str | None = None) -> list[dict]:
-    items = _read_jsonl(usage_path(index))
-    if not since_ts:
-        return items
-    cutoff = _parse_iso(since_ts)
+    """Read usage records from `telemetry.sqlite` (auto-migrating legacy JSONL once if present)."""
+    index = Path(index)
+    _maybe_migrate_for_read(index)
+    cutoff = _parse_iso(since_ts) if since_ts else None
+    if not has_telemetry_db(index):
+        # Fallback read-only when legacy file is on a read-only filesystem
+        items = _read_jsonl(usage_path(index))
+        if cutoff is None:
+            return items
+        return [r for r in items if (_parse_iso(r.get('ts', '')) or cutoff) >= cutoff]
+    with connect_telemetry(index, write=False) as db:
+        rows = db.execute('SELECT * FROM queries ORDER BY id').fetchall()
+    out = [_row_to_usage(r) for r in rows]
     if cutoff is None:
-        return items
-    return [r for r in items if (_parse_iso(r.get('ts', '')) or cutoff) >= cutoff]
+        return out
+    return [r for r in out if (_parse_iso(r.get('ts', '')) or cutoff) >= cutoff]
+
+
+def read_errors(index: Path, since_ts: str | None = None) -> list[dict]:
+    """Read redacted error records from `telemetry.sqlite:errors`."""
+    index = Path(index)
+    if not has_telemetry_db(index):
+        return []
+    cutoff = _parse_iso(since_ts) if since_ts else None
+    with connect_telemetry(index, write=False) as db:
+        rows = db.execute('SELECT * FROM errors ORDER BY id').fetchall()
+    out = [dict(r) for r in rows]
+    if cutoff is None:
+        return out
+    return [r for r in out if (_parse_iso(r.get('ts', '')) or cutoff) >= cutoff]
 
 
 def read_review_queue(index: Path, *, include_closed: bool = False, since_ts: str | None = None) -> list[dict]:
-    """Read review queue entries applying append-only resolution tombstones."""
-    raw = _read_jsonl(queue_path(index))
-    items = {}
-    order = []
-    for rec in raw:
-        rtype = rec.get('type', 'flag')
-        if rtype == 'resolution':
-            tid = rec.get('target_id')
-            if tid in items:
-                items[tid]['status'] = rec.get('status', 'resolved')
-                items[tid]['resolved_by'] = rec.get('author')
-                items[tid]['resolved_at'] = rec.get('ts')
-                if rec.get('proposal_id') is not None:
-                    items[tid]['proposal_id'] = rec.get('proposal_id')
-        else:
-            iid = rec.get('id')
-            if iid:
-                copy = dict(rec)
-                copy.setdefault('status', 'open')
-                items[iid] = copy
-                order.append(iid)
+    """Read review queue entries from `telemetry.sqlite:review_queue`."""
+    index = Path(index)
+    _maybe_migrate_for_read(index)
     cutoff = _parse_iso(since_ts) if since_ts else None
+    if not has_telemetry_db(index):
+        items = _fold_legacy_queue(_read_jsonl(queue_path(index)))
+        out = []
+        for it in items:
+            if not include_closed and it.get('status') != 'open':
+                continue
+            if cutoff is not None:
+                dt = _parse_iso(it.get('ts', ''))
+                if dt is not None and dt < cutoff:
+                    continue
+            out.append(it)
+        return out
+    with connect_telemetry(index, write=False) as db:
+        if include_closed:
+            rows = db.execute('SELECT * FROM review_queue ORDER BY rowid').fetchall()
+        else:
+            rows = db.execute("SELECT * FROM review_queue WHERE status = 'open' ORDER BY rowid").fetchall()
     out = []
-    for iid in order:
-        it = items[iid]
-        if not include_closed and it.get('status') != 'open':
-            continue
+    for r in rows:
+        it = _row_to_queue(r)
         if cutoff is not None:
             dt = _parse_iso(it.get('ts', ''))
             if dt is not None and dt < cutoff:
@@ -573,23 +1055,104 @@ def read_review_queue(index: Path, *, include_closed: bool = False, since_ts: st
 
 def resolve_queue_items(index: Path, item_ids: list[str], *, status: str = 'resolved',
                         author: str = 'owner', proposal_id: int | None = None) -> int:
-    """Append resolution records to `_atlas/review_queue.jsonl` under lock."""
+    """Mark review queue entries resolved/dismissed in `telemetry.sqlite:review_queue`."""
     if not item_ids:
         return 0
     if status not in ('resolved', 'dismissed'):
         raise AtlasError('Queue resolution status must be "resolved" or "dismissed".')
     ts = _iso()
     count = 0
-    with _telemetry_lock(index):
-        for iid in dict.fromkeys(item_ids):
-            rec = {
-                'type': 'resolution',
-                'target_id': str(iid),
-                'status': status,
-                'author': author,
-                'ts': ts,
-                'proposal_id': proposal_id,
-            }
-            _append_queue_unlocked(index, rec)
-            count += 1
+    with connect_telemetry(index, write=True) as db:
+        _begin_immediate(db)
+        try:
+            for iid in dict.fromkeys(str(x) for x in item_ids):
+                cur = db.execute(
+                    'UPDATE review_queue SET status=?, resolved_by=?, resolved_at=? WHERE id=?',
+                    (status, author, ts, iid),
+                )
+                count += cur.rowcount
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
     return count
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return round(float(sorted_vals[0]), 2)
+    idx = (len(sorted_vals) - 1) * (pct / 100.0)
+    lo = int(idx)
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = idx - lo
+    val = sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+    return round(float(val), 2)
+
+
+def stats(index: Path, *, days: int = 30, by: str | None = None) -> dict:
+    """Aggregate operational audit stats over the last `days` from `telemetry.sqlite`."""
+    if int(days) < 1:
+        raise AtlasError('--days must be >= 1.')
+    if by is not None and by not in ('role', 'model', 'command'):
+        raise AtlasError('--by must be one of: role, model, command.')
+    since_ts = _iso(_now() - timedelta(days=int(days)))
+    queries = read_usage(index, since_ts=since_ts)
+    errors = read_errors(index, since_ts=since_ts)
+    open_queue = read_review_queue(index, include_closed=False)
+    opened_in_window = read_review_queue(index, include_closed=True, since_ts=since_ts)
+
+    def _agg(q_list: list[dict], err_count: int | None) -> dict:
+        sessions = len({q['session_id'] for q in q_list if q.get('session_id')})
+        total_q = len(q_list)
+        search_q = [q for q in q_list if q.get('command') in _SEARCH_COMMANDS]
+        zero_q = sum(1 for q in search_q if int(q.get('hit_count', 0)) == 0)
+        z_rate = round(zero_q / len(search_q), 4) if search_q else 0.0
+        lat = sorted(float(q.get('ms', 0.0)) for q in q_list)
+        rec = {
+            'sessions': sessions,
+            'queries': total_q,
+            'search_queries': len(search_q),
+            'zero_hit_queries': zero_q,
+            'zero_hit_rate': z_rate,
+            'latency_ms': {
+                'p50': _percentile(lat, 50),
+                'p95': _percentile(lat, 95),
+                'max': round(lat[-1], 2) if lat else 0.0,
+            },
+        }
+        if err_count is not None:
+            rec['errors'] = err_count
+        return rec
+
+    overall = _agg(queries, len(errors))
+    err_kinds = dict(Counter(e['error_kind'] for e in errors).most_common())
+
+    breakdown = []
+    if by is not None:
+        groups: dict[str, list[dict]] = defaultdict(list)
+        for q in queries:
+            key = (q.get(by) or '').strip() or '(unset)'
+            groups[key].append(q)
+        err_groups: Counter = Counter()
+        if by in ('role', 'command'):
+            for e in errors:
+                key = (e.get(by) or '').strip() or '(unset)'
+                err_groups[key] += 1
+                groups.setdefault(key, [])
+        for grp, q_list in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            ec = err_groups[grp] if by in ('role', 'command') else None
+            breakdown.append({'group': grp} | _agg(q_list, ec))
+
+    return {
+        'days': int(days),
+        'since_ts': since_ts,
+        'by': by,
+        'telemetry_db': str(telemetry_path(index)) if has_telemetry_db(index) else None,
+        **overall,
+        'errors_by_kind': err_kinds,
+        'open_review_queue': len(open_queue),
+        'review_queue_opened': len(opened_in_window),
+        'breakdown': breakdown,
+    }
