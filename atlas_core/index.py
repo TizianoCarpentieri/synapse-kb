@@ -25,6 +25,7 @@ DEFAULT_EXCLUDES = ['.env', '.env.*', '*.pem', '*.key', 'id_rsa', 'id_ed25519',
                     '.gitignore', '.gitattributes', '.gitmodules', '.editorconfig',
                     '*.pyz', 'AGENTS.md',
                     '*.min.js', '*.min.css', 'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml']
+SECTION_WINDOWS_VERSION = '1'
 SQL = '''
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sources(
@@ -42,6 +43,10 @@ CREATE INDEX IF NOT EXISTS node_source ON nodes(sid,kind,start);
 CREATE INDEX IF NOT EXISTS node_heading ON nodes(sid,level,start) WHERE kind='heading';
 CREATE TABLE IF NOT EXISTS dirs(path TEXT PRIMARY KEY,node INTEGER NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(title,body,tokenize='unicode61 remove_diacritics 2');
+CREATE TABLE IF NOT EXISTS section_windows(
+ id INTEGER PRIMARY KEY,sid INTEGER NOT NULL,section_node INTEGER NOT NULL,
+ lead_passage INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS section_window_source ON section_windows(sid,start);
 CREATE TABLE IF NOT EXISTS events(
  seq INTEGER PRIMARY KEY AUTOINCREMENT,ts TEXT NOT NULL,actor TEXT NOT NULL,kind TEXT NOT NULL,
  payload TEXT NOT NULL,prev TEXT NOT NULL,hash TEXT NOT NULL);
@@ -60,6 +65,21 @@ CREATE TABLE IF NOT EXISTS bridges(
  rationale TEXT NOT NULL DEFAULT '',author TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS bridges_fts USING fts5(phrases,rationale,tokenize='unicode61 remove_diacritics 2');
 '''
+
+
+def _supports_contentless_delete() -> bool:
+    """True when SQLite supports FTS5 `content='', contentless_delete=1` (3.43.0+, Constraint R4)."""
+    return sqlite3.sqlite_version_info >= (3, 43, 0)
+
+
+def _search_sections_ddl(contentless_delete: bool | None = None) -> str:
+    use_cd = _supports_contentless_delete() if contentless_delete is None else bool(contentless_delete)
+    if use_cd:
+        return ("CREATE VIRTUAL TABLE IF NOT EXISTS search_sections USING fts5("
+                "title,body,content='',contentless_delete=1,"
+                "tokenize='unicode61 remove_diacritics 2')")
+    return ("CREATE VIRTUAL TABLE IF NOT EXISTS search_sections USING fts5("
+            "title,body,tokenize='unicode61 remove_diacritics 2')")
 
 
 class ClosingConnection(sqlite3.Connection):
@@ -84,10 +104,11 @@ def connect(index: Path, write=False):
         except sqlite3.OperationalError:
             pass
         db.executescript(SQL)
+        db.execute(_search_sections_ddl())
         cols = {r[1] for r in db.execute('PRAGMA table_info(sources)')}
         if 'is_snapshot' not in cols:
             db.execute('ALTER TABLE sources ADD COLUMN is_snapshot INTEGER NOT NULL DEFAULT 0')
-            db.commit()
+        db.commit()
         db.execute('PRAGMA cache_size=-24000')
         db.execute('PRAGMA temp_store=FILE')
     else:
@@ -308,6 +329,100 @@ def group_children(db, parent, fanout, sid=None, cache_path=None, boilerplate=()
         ids = new
 
 
+def _clear_section_windows(db, sid):
+    """Remove all bounded section-window rows and FTS5 entries for one source (R4 safe)."""
+    old_wins = [r[0] for r in db.execute('SELECT id FROM section_windows WHERE sid=?', (sid,))]
+    if old_wins:
+        db.executemany('DELETE FROM search_sections WHERE rowid=?', ((i,) for i in old_wins))
+        db.execute('DELETE FROM section_windows WHERE sid=?', (sid,))
+
+
+def _insert_section_window(db, sid, section_node, lead_passage, start, end, title_indexed, body_text):
+    wid = db.execute(
+        'INSERT INTO section_windows(sid,section_node,lead_passage,start,end) VALUES(?,?,?,?,?)',
+        (sid, section_node, lead_passage, start, end),
+    ).lastrowid
+    db.execute('INSERT INTO search_sections(rowid,title,body) VALUES(?,?,?)',
+               (wid, title_indexed, search_body(body_text)))
+    return wid
+
+
+def refresh_section_windows(db, index: Path, done=()):
+    """Populate `section_windows` and `search_sections` in place from cached `_atlas/testi/*.txt` (no source re-extraction)."""
+    count = 0
+    rows = db.execute(
+        "SELECT id,path,cache,root_node FROM sources WHERE status IN ('ok','vuoto') AND cache IS NOT NULL"
+    ).fetchall()
+    for source in rows:
+        sid = source['id']
+        if sid in done:
+            continue
+        _clear_section_windows(db, sid)
+        passages = db.execute(
+            "SELECT id,start,end,crumbs FROM nodes WHERE sid=? AND kind='passage' ORDER BY start",
+            (sid,),
+        ).fetchall()
+        if len(passages) < 2:
+            continue
+        headings = db.execute(
+            "SELECT id,start,end,level FROM nodes WHERE sid=? AND kind='heading' ORDER BY start,level",
+            (sid,),
+        ).fetchall()
+        # Group consecutive passages by their smallest enclosing heading (matching view.enclosing_section).
+        groups = []
+        stack = []
+        hi = 0
+        n_headings = len(headings)
+        root_node = source['root_node']
+        cur_sec = None
+        cur_items = []
+        for p in passages:
+            p_start = p['start']
+            while stack and stack[-1]['end'] <= p_start:
+                stack.pop()
+            while hi < n_headings and headings[hi]['start'] <= p_start:
+                h = headings[hi]
+                hi += 1
+                if h['end'] > p_start:
+                    while stack and stack[-1]['level'] >= h['level']:
+                        stack.pop()
+                    stack.append(h)
+            sec_id = stack[-1]['id'] if stack else root_node
+            if sec_id == cur_sec:
+                cur_items.append(p)
+            else:
+                if len(cur_items) >= 2:
+                    groups.append((cur_sec, cur_items))
+                cur_sec = sec_id
+                cur_items = [p]
+        if len(cur_items) >= 2:
+            groups.append((cur_sec, cur_items))
+        if not groups:
+            continue
+        cache = index / source['cache']
+        if not cache.is_file():
+            continue
+        with cache.open('rb') as stream:
+            for sec_id, items in groups:
+                crumbs = json.loads(items[0]['crumbs']) if items[0]['crumbs'] else []
+                title_indexed = search_body(source['path'] + ' ' + ' '.join(crumbs))
+                if len(items) <= 4:
+                    w_start, w_end = items[0]['start'], items[-1]['end']
+                    stream.seek(w_start)
+                    body = stream.read(w_end - w_start).decode('utf-8', errors='replace')
+                    _insert_section_window(db, sid, sec_id, items[0]['id'], w_start, w_end, title_indexed, body)
+                    count += 1
+                else:
+                    for i in range(len(items) - 1):
+                        a, b = items[i], items[i + 1]
+                        w_start, w_end = a['start'], b['end']
+                        stream.seek(w_start)
+                        body = stream.read(w_end - w_start).decode('utf-8', errors='replace')
+                        _insert_section_window(db, sid, sec_id, a['id'], w_start, w_end, title_indexed, body)
+                        count += 1
+    return count
+
+
 def index_source(db, sid, path, cache_path, relative_cache, config, warnings, source_hash, progress=None):
     headings, size, final_line, boilerplate = normalize(path, cache_path, warnings)
     if sha_file(path) != source_hash:
@@ -315,6 +430,7 @@ def index_source(db, sid, path, cache_path, relative_cache, config, warnings, so
     source = db.execute('SELECT * FROM sources WHERE id=?', (sid,)).fetchone()
     old_nodes = [r[0] for r in db.execute('SELECT id FROM nodes WHERE sid=? AND kind="passage"', (sid,))]
     db.executemany('DELETE FROM search WHERE rowid=?', ((i,) for i in old_nodes))
+    _clear_section_windows(db, sid)
     db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
     db.execute('DELETE FROM census WHERE sid=?', (sid,))
     folder = directory(db, Path(source['path']).parent.as_posix())
@@ -346,6 +462,10 @@ def index_source(db, sid, path, cache_path, relative_cache, config, warnings, so
     with cache_path.open('rb') as stream:
         for span in spans:
             line = span['line']
+            title_indexed = search_body(source['path'] + ' ' + ' '.join(span['crumbs']))
+            win_buf = []  # bounded <= 4 passages until >4 switches to O(1) sliding pairs
+            sliding = False
+            prev_p = None
             for start, end, text in chunks(stream, span['start'], span['end'], config['words']):
                 nlines = text.count('\n')
                 endline = line + nlines - int(text.endswith('\n'))
@@ -355,14 +475,33 @@ def index_source(db, sid, path, cache_path, relative_cache, config, warnings, so
                                 label=label, start=start, end=end, line=line, end_line=max(line, endline),
                                 crumbs=json_text(span['crumbs']), loc=span['loc'],
                                 checksum=digest(text.encode('utf-8')), sample=sample)
-                title = source['path'] + ' ' + ' '.join(span['crumbs'])
                 db.execute('INSERT INTO search(rowid,title,body) VALUES(?,?,?)',
-                           (node, search_body(title), search_body(text)))
+                           (node, title_indexed, search_body(text)))
+                cur_p = (node, start, end, text)
+                if not sliding:
+                    if len(win_buf) < 4:
+                        win_buf.append(cur_p)
+                    else:
+                        sliding = True
+                        for wi in range(len(win_buf) - 1):
+                            a, b = win_buf[wi], win_buf[wi + 1]
+                            _insert_section_window(db, sid, span['id'], a[0], a[1], b[2], title_indexed, a[3] + b[3])
+                        a, b = win_buf[-1], cur_p
+                        _insert_section_window(db, sid, span['id'], a[0], a[1], b[2], title_indexed, a[3] + b[3])
+                        win_buf.clear()
+                        prev_p = cur_p
+                else:
+                    _insert_section_window(db, sid, span['id'], prev_p[0], prev_p[1], cur_p[2],
+                                           title_indexed, prev_p[3] + cur_p[3])
+                    prev_p = cur_p
                 line += nlines
                 total_words += len(text.split())
                 passage_count += 1
                 if progress and passage_count % 20000 == 0:
                     progress(f'{source["path"]}: {passage_count} passaggi')
+            if not sliding and len(win_buf) >= 2:
+                _insert_section_window(db, sid, span['id'], win_buf[0][0], win_buf[0][1], win_buf[-1][2],
+                                       title_indexed, ''.join(p[3] for p in win_buf))
     for node in reversed(section_nodes):
         group_children(db, node, config['fanout'], sid, cache_path, boilerplate, progress)
         row = db.execute('SELECT sample FROM nodes WHERE parent=? ORDER BY ord,id LIMIT 1', (node,)).fetchone()
@@ -493,6 +632,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                         raise AtlasError('Fonte modificata durante la preparazione; ripetere.')
                     old_nodes = [r[0] for r in db.execute('SELECT id FROM nodes WHERE sid=? AND kind="passage"', (sid,))]
                     db.executemany('DELETE FROM search WHERE rowid=?', ((i,) for i in old_nodes))
+                    _clear_section_windows(db, sid)
                     db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
                     db.execute('DELETE FROM census WHERE sid=?', (sid,))
                     folder = directory(db, Path(relative).parent.as_posix())
@@ -517,6 +657,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                     db.execute('RELEASE source_build')
                     tables.remove_source_tables(output, relative)
                     db.execute('DELETE FROM search WHERE rowid IN (SELECT id FROM nodes WHERE sid=? AND kind="passage")', (sid,))
+                    _clear_section_windows(db, sid)
                     db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
                     db.execute('DELETE FROM census WHERE sid=?', (sid,))
                     folder = directory(db, Path(relative).parent.as_posix())
@@ -554,6 +695,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                     db.execute('UPDATE sources SET sha=?,size=?,mtime=?,kind=? WHERE id=?',
                                (sha, stat.st_size, stat.st_mtime_ns, path.suffix.lower(), sid))
                     db.execute('DELETE FROM search WHERE rowid IN (SELECT id FROM nodes WHERE sid=? AND kind="passage")', (sid,))
+                    _clear_section_windows(db, sid)
                     db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
                     db.execute('DELETE FROM census WHERE sid=?', (sid,))
                     folder = directory(db, Path(relative).parent.as_posix())
@@ -612,6 +754,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                 db.execute('RELEASE source_build')
                 # Old extracted content must not remain searchable after a failed refresh.
                 db.execute('DELETE FROM search WHERE rowid IN (SELECT id FROM nodes WHERE sid=? AND kind="passage")', (sid,))
+                _clear_section_windows(db, sid)
                 db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
                 db.execute('DELETE FROM census WHERE sid=?', (sid,))
                 folder = directory(db, Path(relative).parent.as_posix())
@@ -631,6 +774,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
                 else:
                     prose_changed = True
                 db.execute('DELETE FROM search WHERE rowid IN (SELECT id FROM nodes WHERE sid=? AND kind="passage")', (sid,))
+                _clear_section_windows(db, sid)
                 db.execute('DELETE FROM nodes WHERE sid=?', (sid,))
                 db.execute('DELETE FROM census WHERE sid=?', (sid,))
                 db.execute('DELETE FROM sources WHERE id=?', (sid,))
@@ -641,6 +785,10 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
         rebuild_directories(db, config['fanout'])
         sync_snapshot_flags(db, output)
         set_meta(db, 'twin_aliases', json_text(twin_aliases))
+        if meta(db, 'section_windows_version') != SECTION_WINDOWS_VERSION:
+            # In-place migration from v0.5 indexes using cached _atlas/testi/*.txt (zero re-extraction).
+            refresh_section_windows(db, output, indexed)
+            set_meta(db, 'section_windows_version', SECTION_WINDOWS_VERSION)
         census_changed = meta(db, 'census') != census.VERSION
         if census_changed:
             # An index from an earlier release, or new extraction rules: unchanged sources

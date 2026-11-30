@@ -1879,7 +1879,7 @@ def _table_completeness(index: Path, tables_used: list[dict]) -> dict:
 def query_table(index: Path, name: str, text: str | None = None, where=(), exact: bool = False,
                 min_vals=(), max_vals=(), joins=(), group_by: str | None = None,
                 sort: str | None = None, limit: int = 20, offset: int = 0,
-                max_chars: int = 8000, allowed_paths=None) -> dict:
+                max_chars: int = 8000, allowed_paths=None, *, guide: bool = True) -> dict:
     if not 1 <= limit <= 200 or offset < 0:
         raise AtlasError('--limit must be 1–200 and --offset non-negative.')
     if not 600 <= max_chars <= 200000:
@@ -2101,6 +2101,10 @@ def query_table(index: Path, name: str, text: str | None = None, where=(), exact
         if non_num_notes:
             warnings.append('Shadow column caveats: ' + '; '.join(non_num_notes))
 
+        from . import guides as guides_mod
+        role_obj = allowed_paths if hasattr(allowed_paths, 'allows_guide') else None
+        guidance = guides_mod.chain(index, [tm['source_path'] for tm in tables_used], role=role_obj) if guide else None
+
         return {
             'table': base['name'],
             'source_path': base['source_path'],
@@ -2120,13 +2124,14 @@ def query_table(index: Path, name: str, text: str | None = None, where=(), exact
             'outside_filter': outside,
             'warnings': warnings,
             'completeness': _table_completeness(index, tables_used),
+            'guidance': guidance,
             'ms': round((time.perf_counter() - started) * 1000, 2),
         }
 
 
 def count_table(index: Path, name: str, text: str | None = None, where=(), exact: bool = False,
                 min_vals=(), max_vals=(), joins=(), by: str | None = None,
-                stats: str | None = None, limit: int = 50, allowed_paths=None) -> dict:
+                stats: str | None = None, limit: int = 50, allowed_paths=None, *, guide: bool = True) -> dict:
     if not 1 <= limit <= 500:
         raise AtlasError('--limit must be 1–500.')
     if not has_tables(index):
@@ -2217,6 +2222,9 @@ def count_table(index: Path, name: str, text: str | None = None, where=(), exact
                     f'Join {j["left_table"]} -> {j["table"]["name"]} is one_to_many: '
                     'count reflects joined detail rows, not unique base rows.'
                 )
+        from . import guides as guides_mod
+        role_obj = allowed_paths if hasattr(allowed_paths, 'allows_guide') else None
+        guidance = guides_mod.chain(index, [tm['source_path'] for tm in tables_used], role=role_obj) if guide else None
         out = {
             'table': base['name'],
             'source_path': base['source_path'],
@@ -2228,6 +2236,7 @@ def count_table(index: Path, name: str, text: str | None = None, where=(), exact
             'outside_filter': outside,
             'warnings': warnings,
             'completeness': _table_completeness(index, tables_used),
+            'guidance': guidance,
             'ms': round((time.perf_counter() - started) * 1000, 2),
         }
         if stats_info:
@@ -2837,6 +2846,8 @@ def format_schema(data: dict) -> str:
 
 
 def format_query(data: dict) -> str:
+    from . import guides as guides_mod
+    prefix = guides_mod.format_chain(data['guidance']) if data.get('guidance') else ''
     lines = [
         f'# Table query: {data["table"]}' + (f' "{clean(data["query"], 80)}"' if data['query'] else ''),
         data['completeness']['statement'],
@@ -2859,10 +2870,12 @@ def format_query(data: dict) -> str:
         lines.append(f'- [row {row["_row"]}{via}] ' + ' | '.join(parts))
     if data['continua_offset'] is not None:
         lines.append(f'More rows available: repeat with --offset {data["continua_offset"]}')
-    return '\n'.join(lines) + '\n'
+    return prefix + '\n'.join(lines) + '\n'
 
 
 def format_count(data: dict) -> str:
+    from . import guides as guides_mod
+    prefix = guides_mod.format_chain(data['guidance']) if data.get('guidance') else ''
     lines = [
         f'# Table count: {data["table"]}' + (f' "{clean(data["query"], 80)}"' if data['query'] else ''),
         data['completeness']['statement'],
@@ -2893,7 +2906,7 @@ def format_count(data: dict) -> str:
                 s = g['stats']
                 extra = f' · min={s["min"]} avg={s["avg"]} max={s["max"]}'
             lines.append(f'- {clean(str(g["value"]), 80) or "(empty)"}: {g["count"]}{extra}')
-    return '\n'.join(lines) + '\n'
+    return prefix + '\n'.join(lines) + '\n'
 
 
 def format_probe(hits: list[dict]) -> str:

@@ -5,12 +5,13 @@ import json
 import math
 import os
 import re
+import unicodedata
 from pathlib import Path
 from urllib.parse import quote
 
 from .common import (ACCOUNTED_STATES, AtlasError, EXTRACTED_STATES, GENERIC, STOP, clean, digest,
-                     in_snapshot_folder, keywords, safe_child, sha_file, sha_file_cached, slug, stem_prefix,
-                     terms, words, query_words)
+                     in_snapshot_folder, keywords, safe_child, search_body, sha_file, sha_file_cached, slug,
+                     stem_prefix, terms, words, query_words)
 from .index import connect, get_root, meta, reference, snapshot_folders
 
 
@@ -486,6 +487,104 @@ def _has_source_col(db, col: str) -> bool:
     return any(r[1] == col for r in db.execute('PRAGMA table_info(sources)'))
 
 
+def _has_section_windows(db) -> bool:
+    """True when the index has `section_windows` + `search_sections` populated (safe on unmigrated v0.5 indexes)."""
+    has_tbls = (
+        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='section_windows'").fetchone()
+        and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_sections'").fetchone()
+    )
+    if not has_tbls:
+        return False
+    return bool(db.execute('SELECT 1 FROM section_windows LIMIT 1').fetchone())
+
+
+def _fold_token(word: str) -> str:
+    if word.isascii():
+        return word.casefold()
+    return ''.join(c for c in unicodedata.normalize('NFKD', word.casefold()) if not unicodedata.combining(c))
+
+
+def _resolve_section_windows(db, index: Path, win_rows, tokens, is_prefix=False):
+    """Map matched section windows to their best child passage (most query terms, ties to `lead_passage`)."""
+    if is_prefix:
+        matchers = [
+            ('prefix', stem_prefix(t)) if (len(t) >= 4 and t.isascii() and t.isalpha()) else ('exact', _fold_token(t))
+            for t in tokens
+        ]
+    else:
+        matchers = [('exact', _fold_token(t)) for t in tokens]
+    out = []
+    seen_pids = set()
+    cache_streams = {}
+    cache_rel_by_sid = {}
+    try:
+        for w in win_rows:
+            sid = w['sid']
+            kids = db.execute(
+                "SELECT n.*, s.path FROM nodes n JOIN sources s ON s.id=n.sid "
+                "WHERE n.sid=? AND n.kind='passage' AND n.start>=? AND n.end<=? ORDER BY n.start",
+                (sid, w['win_start'], w['win_end']),
+            ).fetchall()
+            if not kids:
+                lead = db.execute(
+                    'SELECT n.*, s.path FROM nodes n JOIN sources s ON s.id=n.sid WHERE n.id=?',
+                    (w['lead_passage'],),
+                ).fetchone()
+                if lead is None:
+                    continue
+                chosen = lead
+            elif len(kids) == 1:
+                chosen = kids[0]
+            else:
+                if sid not in cache_rel_by_sid:
+                    crow = db.execute('SELECT cache FROM sources WHERE id=?', (sid,)).fetchone()
+                    cache_rel_by_sid[sid] = crow['cache'] if crow and crow['cache'] else None
+                raw_win = None
+                cache_rel = cache_rel_by_sid[sid]
+                if cache_rel:
+                    stream = cache_streams.get(sid)
+                    if stream is None:
+                        cpath = safe_child(index, cache_rel)
+                        if cpath.is_file():
+                            stream = cpath.open('rb')
+                            cache_streams[sid] = stream
+                    if stream is not None:
+                        stream.seek(w['win_start'])
+                        raw_win = stream.read(w['win_end'] - w['win_start'])
+                best_kid = kids[0]
+                best_hits = -1
+                w_start = w['win_start']
+                for k in kids:
+                    if raw_win is not None and 0 <= k['start'] - w_start <= k['end'] - w_start <= len(raw_win):
+                        k_text = raw_win[k['start'] - w_start:k['end'] - w_start].decode('utf-8', errors='replace')
+                    else:
+                        k_text = k['sample'] or ''
+                    p_words = {_fold_token(pw) for pw in words(search_body(k_text))}
+                    hits = 0
+                    for m_kind, pat in matchers:
+                        if m_kind == 'exact':
+                            if pat in p_words:
+                                hits += 1
+                        else:
+                            if any(pw.startswith(pat) for pw in p_words):
+                                hits += 1
+                    if hits > best_hits:
+                        best_hits = hits
+                        best_kid = k
+                chosen = best_kid
+            pid = chosen['id']
+            if pid not in seen_pids:
+                seen_pids.add(pid)
+                out.append(dict(chosen) | {'score': w['score']})
+    finally:
+        for stream in cache_streams.values():
+            try:
+                stream.close()
+            except OSError:
+                pass
+    return out
+
+
 def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=False,
          all_matches=False, offset=0, edition=None, role=None, metrics_out=None):
     if budget is None:
@@ -503,7 +602,7 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
         if edition is not None and str(edition) != current_edition:
             raise AtlasError('Indice aggiornato durante la paginazione: ricominciare la ricerca.')
         node = resolve(db, scope, role=role)
-        vis_extra, vis_params = '', []
+        vis_extra, vis_sec_extra, vis_params = '', '', []
         if role is not None:
             vis_sids = sorted(role.visible_sids(db))
             if not vis_sids:
@@ -512,16 +611,22 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                     metrics_out.update({'hit_count': 0, 'conjunctive_hits': 0, 'outside_filter': None, 'refs_read': [], 'fonti': []})
                 return ({'risultati': [], 'modalita': 'tutti i termini', 'termini': tokens, 'totale_passaggi': 0 if all_matches else None,
                          'continua_offset': None, 'edizione': current_edition, 'outside_filter': None} if as_json else empty_msg)
-            vis_extra = f' AND n.sid IN ({",".join("?" for _ in vis_sids)})'
+            slots = ','.join('?' for _ in vis_sids)
+            vis_extra = f' AND n.sid IN ({slots})'
+            vis_sec_extra = f' AND w.sid IN ({slots})'
             vis_params = vis_sids
-        scope_extra, scope_params = '', []
+        scope_extra, scope_sec_extra, scope_params = '', '', []
         if node['sid'] is not None:
             scope_extra = ' AND n.sid=? AND n.start<? AND n.end>?'
+            scope_sec_extra = ' AND w.sid=? AND w.start<? AND w.end>?'
             scope_params = [node['sid'], node['end'], node['start']]
         elif scope not in {'.', 'root', ''}:
-            scope_extra = ' AND n.id IN (WITH RECURSIVE sub(id) AS (SELECT ? UNION ALL SELECT nodes.id FROM nodes JOIN sub ON nodes.parent=sub.id) SELECT id FROM sub)'
+            sub_cte = '(WITH RECURSIVE sub(id) AS (SELECT ? UNION ALL SELECT nodes.id FROM nodes JOIN sub ON nodes.parent=sub.id) SELECT id FROM sub)'
+            scope_extra = ' AND n.id IN ' + sub_cte
+            scope_sec_extra = ' AND w.lead_passage IN ' + sub_cte
             scope_params = [node['id']]
         extra = scope_extra + vis_extra
+        sec_extra = scope_sec_extra + vis_sec_extra
         params = scope_params + vis_params
         has_snap_col = False
         scope_in_snapshot = False
@@ -536,12 +641,14 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                     if d_row and d_row['path'] != '.':
                         scope_in_snapshot = in_snapshot_folder(d_row['path'] + '/_', snapshot_folders(db))
         two_phase = has_snap_col and not scope_in_snapshot
+        has_sec_win = (not all_matches) and len(tokens) >= 2 and node['kind'] != 'passage' and _has_section_windows(db)
         rows, row_exprs, row_is_snap = [], {}, {}
         mode = 'tutti i termini'
         total = None
         # Select the top window inside FTS first, then join only those rows to the wide metadata.
         # Joining and sorting every match made frequent terms take ~80 s on 1.2M passages.
         joined = ' JOIN nodes n ON n.id=search.rowid' if extra else ''
+        sec_joined = ' JOIN section_windows w ON w.id=search_sections.rowid' if sec_extra else ''
         score = '0' if all_matches else 'bm25(search,3.0,1.0)'
         order = ' ORDER BY search.rowid' if all_matches else ' ORDER BY score,search.rowid'
         # Second tier: every term still required, but inflected forms are accepted
@@ -552,6 +659,10 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
         if not all_matches:
             if variants != quoted:
                 tiers.append((' AND ', variants, 'tutti i termini solo con VARIANTI di desinenza (prefisso); corrispondenze da verificare'))
+            if has_sec_win:
+                tiers.append((' SEC_AND ', quoted, 'tutti i termini nella stessa sezione (finestra contigua)'))
+                if variants != quoted:
+                    tiers.append((' SEC_AND_PREFIX ', variants, 'tutti i termini nella stessa sezione con VARIANTI di desinenza (prefisso); corrispondenze da verificare'))
             if len(variants) >= 2:
                 vis_j = ' JOIN nodes n ON n.id=search.rowid' if vis_extra else ''
                 counts_by_term = [(len(db.execute(f'SELECT search.rowid FROM search{vis_j} WHERE search MATCH ?{vis_extra} LIMIT 500', [v, *vis_params]).fetchall()), -len(v), i, v)
@@ -568,6 +679,7 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
         live_conj = 0
         snap_conj = 0
         fetch_k = limit if all_matches else max(64, limit * 10)
+        sec_fetch_k = max(24, limit * 4)
 
         def _query_tier(expression, snap_flag=None):
             if snap_flag is None:
@@ -590,28 +702,61 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                 [expression, *params, snap_flag, fetch_k],
             ).fetchall()
 
+        def _query_section_tier(expression, is_prefix=False, snap_flag=None):
+            if snap_flag is None:
+                top = (f'SELECT search_sections.rowid id,bm25(search_sections,3.0,1.0) score '
+                       f'FROM search_sections{sec_joined} WHERE search_sections MATCH ?'
+                       + sec_extra + ' ORDER BY score,search_sections.rowid LIMIT ?')
+                win_rows = db.execute(
+                    'SELECT w.id win_id,w.sid,w.section_node,w.lead_passage,w.start win_start,w.end win_end,s.path,top.score '
+                    'FROM (' + top + ') top JOIN section_windows w ON w.id=top.id JOIN sources s ON s.id=w.sid '
+                    'ORDER BY top.score,w.id',
+                    [expression, *params, sec_fetch_k],
+                ).fetchall()
+            else:
+                # Two-phase filter (R1): filter by s.is_snapshot=? via PK lookups, NEVER ORDER BY s.is_snapshot in FTS5.
+                phase_join = ' JOIN section_windows w ON w.id=search_sections.rowid JOIN sources s ON s.id=w.sid'
+                top = (f'SELECT search_sections.rowid id,bm25(search_sections,3.0,1.0) score '
+                       f'FROM search_sections{phase_join} WHERE search_sections MATCH ?'
+                       + sec_extra + ' AND s.is_snapshot=? ORDER BY score,search_sections.rowid LIMIT ?')
+                win_rows = db.execute(
+                    'SELECT w.id win_id,w.sid,w.section_node,w.lead_passage,w.start win_start,w.end win_end,s.path,top.score '
+                    'FROM (' + top + ') top JOIN section_windows w ON w.id=top.id JOIN sources s ON s.id=w.sid '
+                    'ORDER BY top.score,w.id',
+                    [expression, *params, snap_flag, sec_fetch_k],
+                ).fetchall()
+            if not win_rows:
+                return []
+            return _resolve_section_windows(db, index, win_rows, tokens, is_prefix=is_prefix)
+
         if not two_phase:
             for operator, parts, tier_mode in tiers:
                 if operator == ' OR ' and rows:
                     break
-                expression = parts[0] if operator == ' ANCHOR ' else operator.join(parts)
+                is_sec = operator in (' SEC_AND ', ' SEC_AND_PREFIX ')
+                expression = (' AND '.join(parts) if is_sec else (parts[0] if operator == ' ANCHOR ' else operator.join(parts)))
                 if all_matches:
                     total = db.execute('SELECT count(*) FROM search' + joined + ' WHERE search MATCH ?' + extra,
                                        [expression, *params]).fetchone()[0]
-                found = _query_tier(expression, None)
+                if is_sec:
+                    found = _query_section_tier(expression, is_prefix=(operator == ' SEC_AND_PREFIX '), snap_flag=None)
+                else:
+                    found = _query_tier(expression, None)
                 if found:
-                    if operator == ' AND ':
+                    if operator == ' AND ' or is_sec:
                         conjunctive_in_scope += len(found)
                     if not rows:
                         rows = list(found)
-                        row_exprs = {r['id']: expression for r in rows}
+                        if not is_sec:
+                            row_exprs = {r['id']: expression for r in rows}
                         mode = tier_mode
                     else:
                         seen_ids = {r['id'] for r in rows}
                         added = [r for r in found if r['id'] not in seen_ids]
                         if added:
                             rows.extend(added)
-                            row_exprs.update({r['id']: expression for r in added})
+                            if not is_sec:
+                                row_exprs.update({r['id']: expression for r in added})
                             if mode == 'tutti i termini':
                                 mode = 'tutti i termini (più varianti o corrispondenze parziali)'
                     if all_matches or len({(r['sid'], r['crumbs']) for r in rows}) >= limit:
@@ -620,21 +765,27 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
             def _run_tiers(tier_list, snap_flag):
                 out_rows, out_exprs, out_mode, out_conj = [], {}, 'tutti i termini', 0
                 for operator, parts, tier_mode in tier_list:
-                    expression = parts[0] if operator == ' ANCHOR ' else operator.join(parts)
-                    found = _query_tier(expression, snap_flag)
+                    is_sec = operator in (' SEC_AND ', ' SEC_AND_PREFIX ')
+                    expression = (' AND '.join(parts) if is_sec else (parts[0] if operator == ' ANCHOR ' else operator.join(parts)))
+                    if is_sec:
+                        found = _query_section_tier(expression, is_prefix=(operator == ' SEC_AND_PREFIX '), snap_flag=snap_flag)
+                    else:
+                        found = _query_tier(expression, snap_flag)
                     if found:
-                        if operator == ' AND ':
+                        if operator == ' AND ' or is_sec:
                             out_conj += len(found)
                         if not out_rows:
                             out_rows = list(found)
-                            out_exprs = {r['id']: expression for r in out_rows}
+                            if not is_sec:
+                                out_exprs = {r['id']: expression for r in out_rows}
                             out_mode = tier_mode
                         else:
                             seen_ids = {r['id'] for r in out_rows}
                             added = [r for r in found if r['id'] not in seen_ids]
                             if added:
                                 out_rows.extend(added)
-                                out_exprs.update({r['id']: expression for r in added})
+                                if not is_sec:
+                                    out_exprs.update({r['id']: expression for r in added})
                                 if out_mode == 'tutti i termini':
                                     out_mode = 'tutti i termini (più varianti o corrispondenze parziali)'
                         if len({(r['sid'], r['crumbs']) for r in out_rows}) >= limit:
@@ -742,6 +893,30 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                         'top_locations': [{'path': r['path'], 'matches': r['n']} for r in locs],
                     }
                     break
+            if outside_filter is None and has_sec_win:
+                vis_sec_j = ' JOIN section_windows w ON w.id=search_sections.rowid' if vis_sec_extra else ''
+                for check_parts, check_mode in ((quoted, 'section_conjunctive'), (variants, 'section_prefix_conjunctive')):
+                    if check_mode == 'section_prefix_conjunctive' and variants == quoted:
+                        continue
+                    check_expr = ' AND '.join(check_parts)
+                    elsewhere = db.execute(
+                        f'SELECT count(*) FROM search_sections{vis_sec_j} WHERE search_sections MATCH ?{vis_sec_extra}',
+                        [check_expr, *vis_params],
+                    ).fetchone()[0]
+                    if elsewhere > 0:
+                        locs = db.execute(
+                            f'SELECT s.path, count(*) n FROM (SELECT search_sections.rowid FROM search_sections{vis_sec_j} '
+                            f'WHERE search_sections MATCH ?{vis_sec_extra} LIMIT 500) top '
+                            'JOIN section_windows w ON w.id=top.rowid JOIN sources s ON s.id=w.sid '
+                            f'GROUP BY s.path ORDER BY {loc_order} LIMIT 6',
+                            [check_expr, *vis_params],
+                        ).fetchall()
+                        outside_filter = {
+                            'in_filter': 0, 'scope': scope, 'elsewhere_allowed': elsewhere,
+                            'match_mode': check_mode,
+                            'top_locations': [{'path': r['path'], 'matches': r['n']} for r in locs],
+                        }
+                        break
         if not all_matches and rows:
             promoted, seen_ids = [], set()
             for row in rows:
@@ -930,7 +1105,7 @@ def export(index: Path, limit=200):
         # The map of content, for a person: what the collection holds and states, and what was not read.
         from . import overview
         try:
-            panorama = overview.summary(index, budget=30000)
+            panorama = overview.summary(index, budget=30000, guide=False)
         except AtlasError as exc:
             panorama = '# Overview\n\n' + str(exc) + '\n'
         (index / 'panorama.md').write_text(

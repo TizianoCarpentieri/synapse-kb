@@ -1,6 +1,6 @@
 # Synapse KB v0.6 Design Specification — Surgical Plan & `v0.7+` Reserve
 
-> **Status:** In progress — **`Step 1 (S1)`** (`S1.1`–`S1.5`) and **`Step 2 (S2)`** (`graph.py` Policy `v4`) **implemented** (branch `feat/v06-s2`); **`S3`–`S5` remain planned / not yet implemented**. Grounded in `v0.5.0` + post-release commit `94db118`, field A/B findings ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)), and direct code audits of `atlas_core/`.
+> **Status:** In progress — **`Step 1 (S1)`** (`S1.1`–`S1.5`), **`Step 2 (S2)`** (`graph.py` Policy `v4`), and **`Step 3 (S3)`** (`S3.1`–`S3.3`) **implemented** (branch `feat/v06-s3`); **`S4`–`S5` remain planned / not yet implemented**. Grounded in `v0.5.0` + post-release commit `94db118`, field A/B findings ([AB_BENCHMARK_NOTES.md](../AB_BENCHMARK_NOTES.md)), and direct code audits of `atlas_core/`.
 
 ---
 
@@ -72,21 +72,22 @@ All items below were verified directly against `atlas_core/` (commit `0f56b8b`):
   - Bumped `GRAPH_POLICY_VERSION` to `'4'`; excluded snapshots from `n_live`, `df`/`head_df`, ambiguous `by_name` / `unique_titles` / wikilink `Resolver` collisions, and reverse `snapshot -> live` reference injection while preserving explicit forward citations from snapshots.
   - Verified **100% exact edge parity** against Policy `v3` on snapshot-free corpora (`Corpus(100)` 4,000 edges + targeted tie-break/overlap/reference suite in `tests/test_v06_s2.py`, across both in-memory and Bloom-spill paths) and verified **100% live-edge invariance** when copying live files into `Backup/`.
 
-### Step 3 (`S3`) — Section-Window FTS5, Expiring Alerts in `guides/`, & MCP `--toolset`
+### Step 3 (`S3`) — Section-Window FTS5, Expiring Alerts in `guides/`, & MCP `--toolset` *(Implemented)*
 
-1. **Bounded section-window FTS5 (`index.py`, `view.py`) — [R4]:**
-   - Add `section_windows(id INTEGER PRIMARY KEY, sid, section_node, lead_passage, start, end)` + FTS5 virtual table `search_sections` covering `2..4`-passage sections as one window and `> 4`-passage sections as sliding 2-passage seam windows (`[p_i, p_{i+1}]`).
-   - **SQLite version compatibility (R4):** classic `content=''` FTS5 rejects `DELETE` on SQLite `< 3.43` (`contentless_delete=1` requires SQLite `3.43.0+`, whereas Python 3.11+ environments may ship `3.37–3.42`). Use `content='', contentless_delete=1` only when `sqlite3.sqlite_version_info >= (3, 43, 0)`, falling back cleanly to standard FTS5 on older SQLite.
-   - Insert as **Tier 1.5** in `view.find()` (after single-passage `AND`, before `ANCHOR`/`OR`), resolving to `lead_passage` (or highest-term child passage) so `consult` still reads `enclosing_section` within budget.
-2. **Expiring operational alerts inside existing guidance (`guides.py`, `roles.py`, `tables.py`, `overview.py`) — [R5]:**
-   - Extend `guide` with `--alert TEXT --expires ISO_UTC --author NAME` and `--clear-expired`, filtering expired blocks silently at read time (`guides._load()` and `Role.guidance_item()`).
-   - **External-role refinement (R5):** because preset `external` defaults to `workspace_guides = False` (`roles.py`), `guide --alert` MUST support `--for-role NAME` so expiring operational alerts can be written directly into `roles/<name>.md` (read fresh on every turn by `role.guidance_item()`), not only into `guides/<scope>/GUIDE.md`.
-   - Attach applicable guidance (`root` + `role` + table source branch) to `table query`, `table count`, and `overview` responses as well.
-3. **MCP `--toolset` profiles (`mcp_server.py`, `client.py`, `cli.py`):**
-   - Add `--toolset minimal|consult|full` (default `full`, always intersected with active `--role` permissions):
-     - `minimal` (6 tools, ~900 schema tokens for voice/customer): `consult`, `read`, `table_query`, `table_count`, `overview`, `flag_for_review`;
-     - `consult` (9 tools): adds `table_list`, `table_schema`, `explore`;
-     - `full`: all tools allowed by the active role.
+- [x] **S3.1 — Bounded section-window FTS5 (`index.py`, `view.py`) — [R4]:**
+  - Added `section_windows(id INTEGER PRIMARY KEY, sid, section_node, lead_passage, start, end)` and FTS5 virtual table `search_sections` covering `2..4`-passage sections as 1 window and `> 4`-passage sections (including headingless files) as bounded sliding 2-passage seam windows (`[p_i, p_{i+1}]`) in O(1) streaming memory (0 rows for 1-passage sections).
+  - **SQLite version compatibility (R4):** guarded `content='', contentless_delete=1` behind `sqlite3.sqlite_version_info >= (3, 43, 0)` with automatic standard-FTS5 fallback on SQLite `< 3.43`; verified incremental edit/delete lifecycle on both native SQLite `3.49.1` and simulated `< 3.43` fallback.
+  - Added idempotent in-place migration (`refresh_section_windows` reading `_atlas/testi/*.txt` with zero source re-extraction) and safe read-only fallback on unmigrated `v0.5` indexes.
+  - Integrated as **Tier 1.5** in `view.find()` (after single-passage `AND`, before `ANCHOR`/`OR`, preserving R1 live-first two-phase filtering and role `[visibility]`), resolving each matched window to the child passage with the most query terms (ties to `lead_passage`). Scale benchmark (`100` / `1000` products): `database_mib` unchanged (`5.5` / `53.5 MiB`), `1000`-product `index_seconds` `91.17 → 69.39 s`, `search` p50 `14.41 → 13.80 ms`, p95 `24.00 → 23.29 ms`.
+- [x] **S3.2 — Expiring operational alerts inside existing guidance (`guides.py`, `roles.py`, `tables.py`, `overview.py`, `cli.py`, `client.py`) — [R5]:**
+  - Extended `guide` / `guida` with `--alert` / `--avviso TEXT --expires` / `--scadenza ISO_UTC --author NAME` (rejecting `"agent"`) and `--clear-expired` / `--pulisci-scaduti`, silently filtering expired alert blocks at read time in `guides._load()` and `Role.guidance_item()`.
+  - **External-role refinement (R5):** added `--for-role` / `--per-ruolo NAME` writing/clearing UTC-expiring alerts directly inside `roles/<name>.md` (picked up immediately by `Role.guidance_item()` even when `rules_file = ""` and `workspace_guides = False`), journaling `guide_alert_added` and `guide_alerts_cleared` in `events`.
+  - Attached applicable `guidance` (`root` + `role` + source/scope branch, honoring `--no-guide` and `[exposure]`) to `table query`, `table count`, and `overview` (summary, facets, and lenses).
+- [x] **S3.3 — MCP `--toolset` profiles (`mcp_server.py`, `client.py`, `cli.py`):**
+  - Added `--toolset minimal|consult|full` (default `full`, always intersected with active `--role` permissions, never expanding) across MCP `serve` / `Server` and `SynapseClient`:
+    - `minimal` (6 tools, `7,039` schema chars, `-69.6%` vs `full`): `consult`, `read`, `table_query`, `table_count`, `overview`, `flag_for_review`;
+    - `consult` (9 tools, `8,796` schema chars, `-62.0%` vs `full`): adds `table_list`, `table_schema`, `explore`;
+    - `full`: all tools allowed by the active role.
 
 ### Step 4 (`S4`) — Minimal `_atlas/telemetry.sqlite` (WAL), `bridge --lint`, & `atlas eval`
 
@@ -121,7 +122,7 @@ All items below were verified directly against `atlas_core/` (commit `0f56b8b`):
 ## 4. Open Questions & Verification Gate
 
 - **Empirical gate before `v0.7+`:** Round 3 MCP A/B (`S5`) has not been run yet; latency, context overhead of `--toolset consult`, and residual recall gaps after `search_sections` + `bridges` remain **open measurements**.
-- **SQLite `< 3.43` fallback path (`R4`):** verify on CI or simulated fallback flag that incremental `update` deletes and re-inserts `search_sections` cleanly without `OperationalError`.
+- **SQLite `< 3.43` fallback path (`R4`):** verified in `tests/test_v06_s3.py` via simulated `< 3.43` fallback flag (clean incremental edit/delete without `OperationalError`); native CI run on an older SQLite binary remains optional.
 - **Single-pass vs two-phase `view.find()` latency (`R1`):** benchmark both snapshot-free and snapshot-heavy corpora in `scripts/benchmark.py scale`.
 
 ---

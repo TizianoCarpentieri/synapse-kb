@@ -258,16 +258,22 @@ class Role:
             return '0', []
         return f'{alias}.id IN ({",".join("?" for _ in sids)})', sids
 
-    def guidance_item(self) -> dict | None:
+    def rules_path(self) -> Path | None:
+        if self.workspace is None:
+            return None
+        rel = self.rules_file or f'roles/{self.name}.md'
+        return safe_child(self.workspace, rel)
+
+    def guidance_item(self, now=None) -> dict | None:
+        from . import guides
         parts = []
         if self.voice:
             parts.append('Role voice: ' + self.voice)
-        if self.rules_file and self.workspace is not None:
-            p = safe_child(self.workspace, self.rules_file)
-            if p.is_file():
-                body = p.read_text(encoding='utf-8-sig').strip()
-                if body:
-                    parts.append(body)
+        p = self.rules_path()
+        if p is not None and p.is_file():
+            body = guides.filter_active_alerts(p.read_text(encoding='utf-8-sig'), now=now)
+            if body:
+                parts.append(body)
         if not parts:
             return None
         text = '\n\n'.join(parts)

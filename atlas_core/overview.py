@@ -69,18 +69,20 @@ def scope_of(db, selector, role=None):
     if node['sid'] is not None:
         path = db.execute('SELECT path FROM sources WHERE id=?', (node['sid'],)).fetchone()[0]
         if node['kind'] in ('document', 'unavailable'):
-            base = {'label': path, 'where': 's.id=?', 'params': [node['sid']], 'span': None, 'folder': posixpath.dirname(path)}
+            base = {'label': path, 'where': 's.id=?', 'params': [node['sid']], 'span': None,
+                    'folder': posixpath.dirname(path), 'path': path}
         else:
             base = {'label': f"{path} · {reference(db, node['id'])}", 'where': 's.id=?', 'params': [node['sid']],
-                    'span': (node['start'], node['end']), 'folder': posixpath.dirname(path)}
+                    'span': (node['start'], node['end']), 'folder': posixpath.dirname(path), 'path': path}
     else:
         row = db.execute('SELECT path FROM dirs WHERE node=?', (node['id'],)).fetchone()
         if row is None:
             raise AtlasError('Scope must be a folder, a document or a section: ' + str(selector))
         if row[0] == '.':
-            base = {'label': 'whole collection', 'where': '1', 'params': [], 'span': None, 'folder': ''}
+            base = {'label': 'whole collection', 'where': '1', 'params': [], 'span': None, 'folder': '', 'path': ''}
         else:
-            base = {'label': row[0] + '/', 'where': "s.path LIKE ? ESCAPE '\\'", 'params': [_like(row[0])], 'span': None, 'folder': row[0]}
+            base = {'label': row[0] + '/', 'where': "s.path LIKE ? ESCAPE '\\'", 'params': [_like(row[0])],
+                    'span': None, 'folder': row[0], 'path': row[0]}
     if role is not None:
         vis_sql, vis_params = role.visible_sql(db, 's')
         base['where'] = f"({base['where']}) AND ({vis_sql})"
@@ -467,8 +469,10 @@ def _sources(db, index, scope, key, limit, offset):
 
 
 def inventory(index, facet=None, key=None, value=None, scope='root', limit=100, offset=0, *,
-              orphans=False, broken=False, to=None, source=None, metadata=False, every=False, by=None, timeline=False, role=None, full=False):
+              orphans=False, broken=False, to=None, source=None, metadata=False, every=False, by=None, timeline=False,
+              role=None, full=False, guide=True):
     """One facet of the collection, complete: groups with counts, or the rows behind one count."""
+    from . import guides
     if facet is None:
         raise AtlasError('Name a facet: ' + ', '.join(sorted(set(FACETS))) + ', or a reading lens.')
     name = facet.casefold()
@@ -481,7 +485,10 @@ def inventory(index, facet=None, key=None, value=None, scope='root', limit=100, 
                 raise AtlasError('Not found: ' + facet)
             from . import readings
             if readings.has_lens(db, facet):
-                return readings.inventory(index, facet, key, value, scope, limit, offset, by=by, timeline=timeline, every=every, role=role)
+                scope_info = scope_of(db, scope, role=role)
+                data = readings.inventory(index, facet, key, value, scope, limit, offset, by=by, timeline=timeline, every=every, role=role)
+                data['guidance'] = guides.chain(index, [scope_info['path']], role=role) if guide else None
+                return data
             raise AtlasError(f'Unknown facet or lens: {facet}. Facets: fields, links, dates, names, relations, sources'
                              + ('' if (role is not None and role.exposure.get('readings', False) is False) else readings.lens_hint(db)) + '.')
         scope = scope_of(db, scope, role=role)
@@ -502,6 +509,7 @@ def inventory(index, facet=None, key=None, value=None, scope='root', limit=100, 
         else:
             data = _sources(db, index, scope, key, limit, offset)
         data['facet'] = canonical
+        data['guidance'] = guides.chain(index, [scope['path']], role=role) if guide else None
         return data
 
 
@@ -534,8 +542,9 @@ def census_summary(db, index, scope):
             'names': _name_groups(db, scope, 24), 'relations': relations}
 
 
-def summary(index, scope='root', budget=6000, as_json=False, role=None, *, full=False):
+def summary(index, scope='root', budget=6000, as_json=False, role=None, *, full=False, guide=True):
     """The map of content: what the collection holds, what it states about itself, what was not read."""
+    from . import guides
     if not 1200 <= budget <= 200000:
         raise AtlasError('overview: --max-chars 1200–200000.')
     with connect(index) as db:
@@ -584,11 +593,13 @@ def summary(index, scope='root', budget=6000, as_json=False, role=None, *, full=
             if (role is not None and role.exposure.get('readings', False) is False)
             else readings.overview(db, index, scope, role=role)
         )
+        guidance = guides.chain(index, [scope['path']], role=role) if guide else None
         data = facets | {'scope': scope['label'],
                 'collection': {'sources': len(sources), 'read': done['read'], 'passages': done['passages'],
                                'words': sum(r['words'] or 0 for r in sources), 'built': done['built'],
                                'kinds': dict(sorted(kinds.items(), key=lambda item: (-item[1], item[0])))},
                 'completeness': done,
+                'guidance': guidance,
                 'tables': tab_summary, 'table_count': table_count,
                 'cross_format_twins': twins if full else twins[:6], 'twin_count': len(twins),
                 'folders': [{'folder': name} | folders[name] for name in sorted(folders)],
@@ -703,9 +714,13 @@ def render_summary(data, budget):
         sections.append(['## Relation cues — pattern matches, to verify',
                          ' · '.join(f'{name} {count}' for name, count in data['relations'].items()),
                          '→ overview relations ' + next(iter(data['relations']))])
-    room = budget - sum(len(line) + 1 for line in head + tail) - 2
+    from . import guides as guides_mod
+    g_prefix = guides_mod.format_chain(data['guidance']) if data.get('guidance') else ''
+    room = max(0, budget - len(g_prefix) - sum(len(line) + 1 for line in head + tail) - 2)
     body = []
     for section in sections:
+        if room < 120:
+            break
         # The table of contents can be long: it never takes more than half of what is left.
         kept, left = _fit(section, min(room, max(room // 2, 400)) if section is contents else room)
         if len(kept) < 2:
@@ -719,14 +734,17 @@ def render_summary(data, budget):
         room -= sum(len(line) + 1 for line in kept) + 1
         if room < 120:
             break
-    return '\n'.join(head + body + tail)[:budget]
+    return (g_prefix + '\n'.join(head + body + tail))[:budget]
 
 
 def render(data, budget=6000):
     """An inventory as text. The JSON form holds the same records."""
+    from . import guides as guides_mod
+    g_prefix = guides_mod.format_chain(data['guidance']) if data.get('guidance') else ''
     if 'lens' in data:
         from . import readings
-        return readings.render_inventory(data, budget)
+        body_budget = max(400, budget - len(g_prefix)) if g_prefix else budget
+        return g_prefix + readings.render_inventory(data, body_budget)
     title = data['facet'] + ''.join(f' {part}' for part in (data.get('key'), data.get('value')) if part)
     if data.get('view'):
         title += ' — ' + data['view']
@@ -770,9 +788,9 @@ def render(data, budget=6000):
         lines.append(f"{len(data['rows'])} of {data['total']} rows shown; each is read back from the indexed text and compared with its hash.")
     if data.get('continua_offset') is not None:
         lines.append(f"INCOMPLETE LIST. Continue with --offset {data['continua_offset']}.")
-    text = '\n'.join(lines)
+    text = g_prefix + '\n'.join(lines)
     if len(text) > budget:
-        text = text[:budget - 90].rsplit('\n', 1)[0] + '\nOutput cut by --max-chars: raise it, lower --limit, or use --json.'
+        text = text[:max(100, budget - 90)].rsplit('\n', 1)[0] + '\nOutput cut by --max-chars: raise it, lower --limit, or use --json.'
     return text + '\n'
 
 

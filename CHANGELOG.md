@@ -116,6 +116,47 @@ filesystem:
   edges) scale tier now runs end-to-end (`331.5 MiB` total process RSS,
   `graph_seconds = 151.7 s`, `gold_target_in_first_6 = 1.0`).
 
+`v0.6.0` Step 3 (`S3.1`–`S3.3`) — Section-window FTS5, expiring operational alerts, & MCP `--toolset` (see [docs/DESIGN_V06.md](docs/DESIGN_V06.md)):
+
+- **Bounded section-window FTS5 (`S3.1` / R4 — `atlas_core/index.py`, `atlas_core/view.py`):**
+  added `section_windows(id, sid, section_node, lead_passage, start, end)` and
+  FTS5 virtual table `search_sections` indexing `2..4`-passage sections as one
+  window and `> 4`-passage sections (including headingless files) as bounded
+  sliding 2-passage seam windows (`[p_i, p_{i+1}]`) in O(1) streaming memory
+  (1-passage sections add 0 rows). Guarded `content='', contentless_delete=1`
+  strictly behind `sqlite3.sqlite_version_info >= (3, 43, 0)` with clean
+  standard-FTS5 fallback on SQLite `< 3.43` so incremental `DELETE` never fails.
+  Added idempotent in-place migration (`refresh_section_windows`, reading
+  cached `_atlas/testi/*.txt` with zero source re-extraction) and read-only
+  fallback on unmigrated `v0.5` indexes. Integrated `search_sections` as
+  **Tier 1.5** in `view.find()` (after single-passage `AND`, before
+  `ANCHOR`/`OR`, preserving R1 live-first two-phase filtering and role
+  `[visibility]`), resolving each matched window to the child passage with the
+  most query terms (breaking ties to `lead_passage`). Scale benchmark (`100` /
+  `1000` products) confirmed zero DB bloat (`5.5` / `53.5 MiB`) and zero search
+  latency regression (`1000`-product `search` p50 `14.41 → 13.80 ms`, p95
+  `24.00 → 23.29 ms`).
+- **Expiring operational alerts (`S3.2` / R5 — `atlas_core/guides.py`, `atlas_core/roles.py`, `atlas_core/tables.py`, `atlas_core/overview.py`, `atlas_core/cli.py`, `atlas_core/client.py`):**
+  extended `guide` / `guida` with `--alert` / `--avviso TEXT`,
+  `--expires` / `--scadenza ISO_UTC`, `--for-role` / `--per-ruolo NAME`, and
+  `--clear-expired` / `--pulisci-scaduti` (rejecting `--author agent` and
+  recording `guide_alert_added` / `guide_alerts_cleared` events). Expired alert
+  blocks are silently filtered at read time in both `guides._load()` and
+  `Role.guidance_item()`. `--for-role NAME` writes/clears expiring UTC alerts
+  directly inside `roles/<name>.md` (read fresh on every turn even when
+  `rules_file` is empty and `workspace_guides = False` on `external` roles).
+  Attached applicable `guidance` (`root` + `role` + source/scope branch,
+  honoring `[exposure]` and `--no-guide`) to `table query`, `table count`, and
+  `overview` (summary, facets, and lenses; static `_atlas/panorama.md` export
+  passes `guide=False`).
+- **Bounded MCP & `SynapseClient` `--toolset` profiles (`S3.3` — `atlas_core/mcp_server.py`, `atlas_core/client.py`, `atlas_core/cli.py`):**
+  added `--toolset minimal|consult|full` (default `full`, always intersected
+  with active `--role` permissions, never expanding): `minimal` exposes 6 tools
+  (`consult`, `read`, `table_query`, `table_count`, `overview`,
+  `flag_for_review`; `-69.6%` schema bytes vs `full`), `consult` exposes 9 tools
+  (adding `table_list`, `table_schema`, `explore`; `-62.0%`), and `full`
+  exposes all tools allowed by the active role.
+
 ## 0.5.0 — 2026-11-26
 
 Complete multi-structure, multi-role, and offline-calibrated release implementing

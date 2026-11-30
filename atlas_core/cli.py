@@ -134,6 +134,9 @@ def parser():
             c.add_argument('--verifica', '--verify', action='store_true',
                            help='With --rebuild: re-hash every source file on disk instead of trusting stat metadata.')
             c.add_argument('--output', type=Path, help='Export role-filtered visuals snapshot to DIR.')
+        elif name == 'servi':
+            c.add_argument('--toolset', choices=('minimal', 'consult', 'full'), default='full',
+                           help='MCP tool profile (always intersected with active --role permissions; default: full).')
         elif name == 'panorama':
             c.add_argument('voci', nargs='*', metavar='FACET [KEY [VALUE]]',
                            help='Nothing: the map of the whole collection. A facet (fields/campi, links/collegamenti, '
@@ -144,6 +147,7 @@ def parser():
             c.add_argument('--offset', type=int, default=0)
             c.add_argument('--max-chars', type=int, default=6000)
             c.add_argument('--completo', '--full', action='store_true', help='Include full coverage path lists and expanded summary previews.')
+            c.add_argument('--no-guide', action='store_true', help='Omit the workspace guidance for this branch.')
             c.add_argument('--orfani', '--orphans', action='store_true', help='links: documents no other document links to.')
             c.add_argument('--rotti', '--broken', action='store_true', help='links: links that name no file, or more than one.')
             c.add_argument('--verso', '--to', metavar='PATH', help='links: who links to this document.')
@@ -189,11 +193,19 @@ def parser():
             c.add_argument('--max-chars', type=int, default=20000)
             c.add_argument('--author', default='agent')
         elif name == 'guida':
-            c.add_argument('ambito', nargs='?', default='root', help='Folder or document path in the collection; root by default.')
+            c.add_argument('ambito', nargs='?', default=None, help='Folder or document path in the collection; root by default.')
             c.add_argument('--set', dest='set_text', metavar='TEXT', help='Replace the guide of this scope.')
             c.add_argument('--set-file', type=Path, metavar='FILE', help='Replace the guide with the content of a text file.')
             c.add_argument('--remove', action='store_true')
             c.add_argument('--list', dest='list_all', action='store_true')
+            c.add_argument('--alert', '--avviso', dest='alert', metavar='TEXT',
+                           help='Append an expiring UTC operational alert (requires --expires ISO_UTC and human --author).')
+            c.add_argument('--expires', '--scadenza', dest='expires', metavar='ISO_UTC',
+                           help='UTC expiration timestamp for --alert (e.g. 2026-12-31T23:59:59Z or YYYY-MM-DD).')
+            c.add_argument('--for-role', '--per-ruolo', dest='for_role', metavar='NAME',
+                           help='Write/clear expiring operational alerts inside WORKSPACE/roles/NAME.md (Constraint R5).')
+            c.add_argument('--clear-expired', '--pulisci-scaduti', dest='clear_expired', action='store_true',
+                           help='Remove expired operational alert blocks from guides and/or roles/<name>.md.')
             c.add_argument('--author', default='owner')
         elif name == 'tabella':
             c.add_argument('azione', nargs='?', default='list',
@@ -213,6 +225,7 @@ def parser():
             c.add_argument('--ambito', '--scope', default='', help='list: restrict to a folder or source path.')
             c.add_argument('--completo', '--full', action='store_true',
                            help='list: include all candidate joins instead of capping to top 12.')
+            c.add_argument('--no-guide', action='store_true', help='Omit the workspace guidance for this branch.')
             c.add_argument('--limit', type=int)
             c.add_argument('--offset', type=int, default=0)
             c.add_argument('--max-chars', type=int, default=None)
@@ -370,7 +383,8 @@ def run(args):
         raise AtlasError('Index missing. Run init or update; from the repository pass --workspace workspaces/main.')
     if args.command == 'servi':
         from .mcp_server import serve
-        return serve(index, args.workspace, role_name=getattr(args, 'role', None))
+        return serve(index, args.workspace, role_name=getattr(args, 'role', None),
+                     toolset=getattr(args, 'toolset', 'full'))
     return dispatch(args, index)
 
 
@@ -388,7 +402,8 @@ def mutates(a):
             (a.command == 'precedente' and _given(a, 'record', 'confirm_reuse')) or
             (a.command == 'studia' and _given(a, 'define', 'define_json', 'record', 'record_json', 'revoke', 'confirm', 'alias')) or
             (a.command == 'sintesi' and _given(a, 'add', 'add_json', 'react', 'revoke')) or
-            (a.command == 'guida' and (a.set_text is not None or a.set_file is not None or a.remove)) or
+            (a.command == 'guida' and (a.set_text is not None or a.set_file is not None or a.remove
+                                       or getattr(a, 'alert', None) is not None or getattr(a, 'clear_expired', False))) or
             (a.command == 'appunti' and (a.revoke is not None or a.rebind is not None or a.import_file is not None)))
 
 
@@ -532,7 +547,7 @@ def query(a, index, role=None):
                 group_by=a.group_by, sort=a.sort,
                 limit=a.limit if a.limit is not None else 20, offset=a.offset,
                 max_chars=a.max_chars if a.max_chars is not None else 8000,
-                allowed_paths=role,
+                allowed_paths=role, guide=not a.no_guide,
             )
             of = data.get('outside_filter')
             _log_usage_safe(
@@ -551,7 +566,7 @@ def query(a, index, role=None):
                 index, a.nome, text=a.testo, where=a.where, exact=a.exact,
                 min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
                 by=a.by, stats=a.stats, limit=a.limit if a.limit is not None else 50,
-                allowed_paths=role,
+                allowed_paths=role, guide=not a.no_guide,
             )
             of = data.get('outside_filter')
             _log_usage_safe(
@@ -574,11 +589,11 @@ def query(a, index, role=None):
             raise AtlasError('overview takes at most FACET KEY VALUE.')
         scope = localize(index, [a.ambito])[0]
         if not a.voci:
-            return overview.summary(index, scope, a.max_chars, a.json, role=role, full=a.completo)
+            return overview.summary(index, scope, a.max_chars, a.json, role=role, full=a.completo, guide=not a.no_guide)
         data = overview.inventory(index, *a.voci, scope=scope, limit=a.limit, offset=a.offset, orphans=a.orfani,
                                   broken=a.rotti, to=localize(index, [a.verso])[0] if a.verso else None,
                                   source=localize(index, [a.da])[0] if a.da else None, metadata=a.metadati,
-                                  every=a.tutti, by=a.per, timeline=a.tempo, role=role, full=a.completo)
+                                  every=a.tutti, by=a.per, timeline=a.tempo, role=role, full=a.completo, guide=not a.no_guide)
         return data if a.json else overview.render(data, a.max_chars)
     if a.command == 'precedente':
         from . import precedents
@@ -682,12 +697,27 @@ def query(a, index, role=None):
     if a.command == 'guida':
         if a.list_all:
             return guides.listing(index, role=role)
+        if a.expires is not None and a.alert is None:
+            raise AtlasError('--expires requires --alert TEXT.')
+        if a.alert is not None and a.expires is None:
+            raise AtlasError('--alert requires --expires ISO_UTC.')
+        if a.for_role and not (a.alert is not None or a.clear_expired):
+            raise AtlasError('--for-role applies to --alert or --clear-expired.')
+        if a.for_role and a.ambito is not None:
+            raise AtlasError('Cannot combine a folder scope with --for-role; role alerts are stored in roles/<name>.md.')
+        mut_ops = sum((a.set_text is not None, a.set_file is not None, a.remove, a.alert is not None, a.clear_expired))
+        if mut_ops > 1:
+            raise AtlasError('Use one of --set, --set-file, --remove, --alert, or --clear-expired.')
+        if a.alert is not None:
+            target_scope = '' if a.for_role else localize(index, [a.ambito or 'root'])[0]
+            return guides.add_alert(index, target_scope, a.alert, a.expires, a.author, for_role=a.for_role)
+        if a.clear_expired:
+            target_scope = None if (a.for_role or a.ambito is None) else localize(index, [a.ambito])[0]
+            return guides.clear_expired(index, target_scope, a.author, for_role=a.for_role)
         if a.set_text is not None or a.set_file is not None or a.remove:
-            if sum((a.set_text is not None, a.set_file is not None, a.remove)) != 1:
-                raise AtlasError('Use one of --set, --set-file or --remove.')
             text = '' if a.remove else a.set_text if a.set_text is not None else a.set_file.read_text(encoding='utf-8-sig')
-            return guides.save(index, localize(index, [a.ambito])[0], text, a.author)
-        data = guides.show(index, localize(index, [a.ambito])[0], role=role)
+            return guides.save(index, localize(index, [a.ambito or 'root'])[0], text, a.author)
+        data = guides.show(index, localize(index, [a.ambito or 'root'])[0], role=role)
         return data if a.json else guides.format_chain(data) or 'No guidance for this scope or the folders above it.'
     if a.command == 'stato':
         result = report(index, role=role)

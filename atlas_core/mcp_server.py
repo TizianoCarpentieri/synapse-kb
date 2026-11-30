@@ -33,6 +33,24 @@ READONLY_EXTRA_TOOLS = frozenset({'flag_for_review'})
 # Admin-only calibration and bridge tools (never exposed to `readonly` roles).
 ADMIN_ONLY_TOOLS = frozenset({'bridges', 'add_bridge', 'confirm_bridge', 'revoke_bridge',
                               'calibrate_inspect', 'calibrate_approve', 'calibrate_reject'})
+# Bounded MCP / client toolset profiles (always intersected with active role permissions).
+TOOLSETS = {
+    'minimal': frozenset({
+        'consult', 'read', 'table_query', 'table_count', 'overview', 'flag_for_review',
+    }),
+    'consult': frozenset({
+        'consult', 'read', 'table_query', 'table_count', 'overview', 'flag_for_review',
+        'table_list', 'table_schema', 'explore',
+    }),
+    'full': None,
+}
+
+
+def normalize_toolset(toolset: str | None) -> str:
+    val = (toolset or 'full').strip().casefold()
+    if val not in TOOLSETS:
+        raise AtlasError(f'Unknown toolset "{toolset}". Choose: minimal, consult, full.')
+    return val
 
 
 def _tool(name, description, properties=None, required=(), read_only=True):
@@ -354,11 +372,12 @@ def _argv(name, a):
 
 
 class Server:
-    def __init__(self, index, workspace=None, stdin=None, stdout=None, role_name=None):
+    def __init__(self, index, workspace=None, stdin=None, stdout=None, role_name=None, toolset='full'):
         from . import roles
         self.index = Path(index)
         self.workspace = Path(workspace) if workspace else None
         self._role_reloader = roles.RoleReloader(self.index, role_name)
+        self.toolset = normalize_toolset(toolset)
         self.session_id = 'mcp-' + uuid.uuid4().hex[:12]
         self.stdin = stdin or sys.stdin.buffer
         self.stdout = stdout or sys.stdout.buffer
@@ -375,9 +394,12 @@ class Server:
     def allowed_tools(self):
         role = self.role
         readonly = self._role_reloader.locked_readonly or bool(role is not None and role.is_readonly)
+        ts_allow = TOOLSETS[self.toolset]
         out = []
         for t in TOOLS:
             name = t['name']
+            if ts_allow is not None and name not in ts_allow:
+                continue
             if name == 'update' and not self.workspace:
                 continue
             if role is not None:
@@ -585,5 +607,5 @@ class Server:
                     self.send({'jsonrpc': '2.0', 'method': 'notifications/resources/updated', 'params': {'uri': uri}})
 
 
-def serve(index, workspace=None, role_name=None):
-    Server(index, workspace, role_name=role_name).run()
+def serve(index, workspace=None, role_name=None, toolset='full'):
+    Server(index, workspace, role_name=role_name, toolset=toolset).run()

@@ -15,7 +15,7 @@ import uuid
 from . import consult as consult_mod
 from . import guides, memory, overview, roles, tables, telemetry, view
 from .common import AtlasError
-from .mcp_server import ADMIN_ONLY_TOOLS, READONLY_EXTRA_TOOLS, TOOLS
+from .mcp_server import ADMIN_ONLY_TOOLS, READONLY_EXTRA_TOOLS, TOOLSETS, TOOLS, normalize_toolset
 from .workspace import load_workspace
 
 
@@ -23,7 +23,8 @@ class SynapseClient:
     """Fast in-process consultation boundary for custom agent and voice harnesses."""
 
     def __init__(self, workspace: str | Path, *, role: str | None = None,
-                 session_id: str | None = None, index: str | Path | None = None):
+                 session_id: str | None = None, index: str | Path | None = None,
+                 toolset: str = 'full'):
         if index is not None:
             self.workspace = Path(workspace).resolve() if workspace else None
             self.index = Path(index).resolve()
@@ -34,6 +35,7 @@ class SynapseClient:
         if not (self.index / 'atlas.sqlite').is_file():
             raise AtlasError('Index missing. Run init or update first.')
         self._role_reloader = roles.RoleReloader(self.index, role)
+        self.toolset = normalize_toolset(toolset)
         self.session_id = session_id or ('py-' + uuid.uuid4().hex[:12])
 
     @property
@@ -130,15 +132,16 @@ class SynapseClient:
         return res
 
     def overview(self, *args, scope: str = 'root', limit: int = 50, offset: int = 0,
-                 max_chars: int = 6000, as_json: bool = True, full: bool = False, **kwargs):
+                 max_chars: int = 6000, as_json: bool = True, full: bool = False,
+                 guide: bool = True, **kwargs):
         role = self.role
         scope_loc = view.localize(self.index, [scope])[0]
         for key in ('to', 'source'):  # absolute paths of original files, as the CLI accepts them
             if kwargs.get(key):
                 kwargs[key] = view.localize(self.index, [kwargs[key]])[0]
         if not args:
-            return overview.summary(self.index, scope_loc, max_chars, as_json, role=role, full=full)
-        data = overview.inventory(self.index, *args, scope=scope_loc, limit=limit, offset=offset, role=role, full=full, **kwargs)
+            return overview.summary(self.index, scope_loc, max_chars, as_json, role=role, full=full, guide=guide)
+        data = overview.inventory(self.index, *args, scope=scope_loc, limit=limit, offset=offset, role=role, full=full, guide=guide, **kwargs)
         return data if as_json else overview.render(data, max_chars)
 
     def explore(self, reference: str = 'root', *, offset: int = 0, max_chars: int | None = None) -> dict:
@@ -164,13 +167,13 @@ class SynapseClient:
     def table_query(self, name: str, query: str | None = None, *, where=(), exact: bool = False,
                     min_vals=(), max_vals=(), joins=(), group_by: str | None = None,
                     sort: str | None = None, limit: int = 20, offset: int = 0,
-                    max_chars: int = 8000) -> dict:
+                    max_chars: int = 8000, guide: bool = True) -> dict:
         role = self.role
         data = tables.query_table(
             self.index, name, text=query, where=where, exact=exact,
             min_vals=min_vals, max_vals=max_vals, joins=joins,
             group_by=group_by, sort=sort, limit=limit, offset=offset,
-            max_chars=max_chars, allowed_paths=role,
+            max_chars=max_chars, allowed_paths=role, guide=guide,
         )
         of = data.get('outside_filter')
         self._log(
@@ -186,12 +189,12 @@ class SynapseClient:
 
     def table_count(self, name: str, query: str | None = None, *, where=(), exact: bool = False,
                     min_vals=(), max_vals=(), joins=(), by: str | None = None,
-                    stats: str | None = None, limit: int = 50) -> dict:
+                    stats: str | None = None, limit: int = 50, guide: bool = True) -> dict:
         role = self.role
         data = tables.count_table(
             self.index, name, text=query, where=where, exact=exact,
             min_vals=min_vals, max_vals=max_vals, joins=joins,
-            by=by, stats=stats, limit=limit, allowed_paths=role,
+            by=by, stats=stats, limit=limit, allowed_paths=role, guide=guide,
         )
         of = data.get('outside_filter')
         self._log(
@@ -225,10 +228,13 @@ class SynapseClient:
         }
         role = self.role
         readonly = self._role_reloader.locked_readonly or bool(role is not None and role.is_readonly)
+        ts_allow = TOOLSETS[self.toolset]
         out = []
         for t in TOOLS:
             name = t['name']
             if name not in supported:
+                continue
+            if ts_allow is not None and name not in ts_allow:
                 continue
             if readonly:
                 if name in ADMIN_ONLY_TOOLS:
