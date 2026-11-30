@@ -74,18 +74,23 @@ def parser():
                 c.add_argument('--ambito', '--scope', default='root')
                 c.add_argument('--limit', type=int, default=3, help='Source texts to read in full (1–8).')
                 continue
-            c.add_argument('--offset', type=int, default=0)
             if name == 'esplora':
                 c.add_argument('riferimento', nargs='?', default='root')
                 c.add_argument('--richiesta')
+                c.add_argument('--offset', type=int, default=0,
+                               help='Zero-based entry offset for map pagination (copy from continua_offset).')
             elif name == 'cerca':
                 c.add_argument('richiesta')
                 c.add_argument('--ambito', '--scope', default='root')
                 c.add_argument('--limit', type=int, default=6)
                 c.add_argument('--tutti', '--all', action='store_true')
+                c.add_argument('--offset', type=int, default=0,
+                               help='Zero-based result offset for --all/--tutti pagination (copy from continua_offset).')
                 c.add_argument('--edizione')
             else:
                 c.add_argument('riferimenti', nargs='+')
+                c.add_argument('--offset', type=int, default=0,
+                               help='UTF-8 byte offset within the reference (copy from continua_offset; NOT a line number — for lines use path:LINE).')
                 c.add_argument('--verifica', action='store_true')
                 c.add_argument('--vicini', '--neighbors', type=int, default=0)
                 c.add_argument('--sezione', '--section', action='store_true',
@@ -203,9 +208,12 @@ def parser():
             c.add_argument('--by', '--per', dest='by', metavar='COL')
             c.add_argument('--stats', metavar='NUM_COL')
             c.add_argument('--sort', metavar='relevance|COL:asc|COL:desc')
+            c.add_argument('--ambito', '--scope', default='', help='list: restrict to a folder or source path.')
+            c.add_argument('--completo', '--full', action='store_true',
+                           help='list: include all candidate joins instead of capping to top 12.')
             c.add_argument('--limit', type=int)
             c.add_argument('--offset', type=int, default=0)
-            c.add_argument('--max-chars', type=int, default=8000)
+            c.add_argument('--max-chars', type=int, default=None)
         elif name == 'ruolo':
             c.add_argument('azione', nargs='?', default='list',
                            choices=('list', 'elenco', 'init', 'crea', 'preview', 'anteprima'),
@@ -266,16 +274,19 @@ def parser():
 def update(source, index, profile=DEFAULT_PROFILE, snapshot_folders=None, **kwargs):
     from .common import json_text, snapshot_names
     from .graph import build_dependencies, graph_policy
-    from .index import build, connect, meta, set_meta
+    from .index import build, connect, meta, set_meta, sync_snapshot_flags
     from . import bridges, memory, readings
     from .visuals import export_graph
     folders = snapshot_names(snapshot_folders) if snapshot_folders is not None else None
     result = build(source, output=index, profile=profile, **kwargs)
     if folders is not None:
         with connect(index, write=True) as db:
-            if meta(db, 'snapshot_folders') != json_text(list(folders)):
+            changed_folders = meta(db, 'snapshot_folders') != json_text(list(folders))
+            if changed_folders or meta(db, 'has_snapshots') is None:
                 db.execute('BEGIN IMMEDIATE')
-                set_meta(db, 'snapshot_folders', json_text(list(folders)))
+                if changed_folders:
+                    set_meta(db, 'snapshot_folders', json_text(list(folders)))
+                sync_snapshot_flags(db, index, folders)
                 db.commit()
     skip_graph = False
     if not result.get('prose_changed', True) and not kwargs.get('force'):
@@ -387,10 +398,11 @@ def _log_usage_safe(index, **kwargs):
         pass
 
 
-def dispatch(args, index):
+def dispatch(args, index, role=None):
     """Readers run on a database snapshot; only mutations queue behind the writer lock."""
     from . import roles
-    role = roles.load_role(index, getattr(args, 'role', None))
+    if role is None:
+        role = roles.load_role(index, getattr(args, 'role', None))
     if role is not None and role.is_readonly and mutates(args):
         raise AtlasError('Operation not permitted for readonly role: ' + role.name)
     if not mutates(args):
@@ -490,8 +502,21 @@ def query(a, index, role=None):
         from . import tables
         action = a.azione
         if action in ('list', 'elenco'):
-            data = tables.list_tables(index, allowed_paths=role)
-            return data if a.json else tables.format_list(data)
+            scope_arg = a.ambito
+            if scope_arg and scope_arg not in ('.', 'root'):
+                from .view import localize
+                scope_arg = localize(index, [scope_arg])[0]
+            budget = a.max_chars if a.max_chars is not None else (200000 if a.completo else 8000)
+            if a.json:
+                return tables.list_tables(
+                    index, allowed_paths=role, scope=scope_arg,
+                    offset=a.offset, max_chars=budget, full=a.completo,
+                )
+            data = tables.list_tables(
+                index, allowed_paths=role, scope=scope_arg,
+                offset=a.offset, max_chars=None, full=True,
+            )
+            return tables.format_list(data, max_chars=budget, full=a.completo)
         if not a.nome:
             raise AtlasError(f'table {action} requires a table name. Run `table list` first.')
         if action == 'schema':
@@ -503,7 +528,8 @@ def query(a, index, role=None):
                 index, a.nome, text=a.testo, where=a.where, exact=a.exact,
                 min_vals=a.min_vals, max_vals=a.max_vals, joins=a.joins,
                 group_by=a.group_by, sort=a.sort,
-                limit=a.limit if a.limit is not None else 20, offset=a.offset, max_chars=a.max_chars,
+                limit=a.limit if a.limit is not None else 20, offset=a.offset,
+                max_chars=a.max_chars if a.max_chars is not None else 8000,
                 allowed_paths=role,
             )
             of = data.get('outside_filter')
@@ -600,40 +626,44 @@ def query(a, index, role=None):
         from . import telemetry
         t0 = time.perf_counter()
         a.ambito = localize(index, [a.ambito])[0]
-        data = find(index, a.richiesta, a.ambito, a.limit, a.max_chars, True, a.tutti, a.offset, a.edizione, role=role)
-        refs = [r['ref'] for r in data['risultati']]
+        metrics = {}
+        res = find(index, a.richiesta, a.ambito, a.limit, a.max_chars, a.json, a.tutti, a.offset, a.edizione,
+                   role=role, metrics_out=metrics)
+        refs = metrics.get('refs_read', [])
         relations = memory.related(index, refs, a.related_limit, role=role) if refs and not a.no_graph else None
-        guidance = guided([r['fonte'] for r in data['risultati']] + [guides.scope_of(index, a.ambito, role=role)])
-        of = data.get('outside_filter')
+        guidance = guided(metrics.get('fonti', []) + [guides.scope_of(index, a.ambito, role=role)])
+        of = metrics.get('outside_filter')
         _log_usage_safe(
             index, command='search', role=role, session_id=getattr(a, 'session_id', None),
             query=a.richiesta, filters=telemetry.redact_filters(index, scope=a.ambito),
-            hit_count=len(data['risultati']), conjunctive_hits=data.get('conjunctive_hits', 0),
+            hit_count=metrics.get('hit_count', 0), conjunctive_hits=metrics.get('conjunctive_hits', 0),
             outside_filter_hits=of['elsewhere_allowed'] if of else 0,
             outside_locations=of.get('top_locations', []) if of else [],
             ms=(time.perf_counter() - t0) * 1000.0,
             refs_read=refs,
         )
         if a.json:
-            data['related'], data['guidance'] = relations, guidance
-            return data
-        text = find(index, a.richiesta, a.ambito, a.limit, a.max_chars, False, a.tutti, a.offset, a.edizione, role=role)
-        return (guides.format_chain(guidance) if guidance else '') + (memory.format_related(relations) if relations else '') + text
+            res['related'], res['guidance'] = relations, guidance
+            return res
+        return (guides.format_chain(guidance) if guidance else '') + (memory.format_related(relations) if relations else '') + res
     if a.command == 'leggi':
         from . import telemetry
         t0 = time.perf_counter()
         a.riferimenti = localize(index, a.riferimenti)
-        data = read(index, a.riferimenti, a.max_chars, a.offset, a.verifica, True, a.vicini, a.sezione, role=role)
+        metrics = {}
+        res = read(index, a.riferimenti, a.max_chars, a.offset, a.verifica, a.json, a.vicini, a.sezione,
+                   role=role, metrics_out=metrics)
+        hit_count = metrics.get('hit_count', 0)
         _log_usage_safe(
             index, command='read', role=role, session_id=getattr(a, 'session_id', None),
-            query='', filters={}, hit_count=len(data), conjunctive_hits=len(data),
+            query='', filters={}, hit_count=hit_count, conjunctive_hits=hit_count,
             ms=(time.perf_counter() - t0) * 1000.0,
-            refs_read=[r.get('ref', '') for r in data if r.get('ref')],
+            refs_read=metrics.get('refs_read', []),
         )
-        guidance = guided([r['fonte'] for r in data])
+        guidance = guided(metrics.get('fonti', []))
         if a.json:
             given = set()
-            for record in data:
+            for record in res:
                 is_tab = str(record.get('ref', '')).startswith('table:')
                 record['related'] = (memory.related(index, [record['ref']], a.related_limit, role=role)
                                      if (not a.no_graph and not is_tab and record.get('status') != 'skipped_twin') else None)
@@ -643,11 +673,10 @@ def query(a, index, role=None):
                     own['items'] = [g for g in own['items'] if g['scope'] not in given]
                     given.update(g['scope'] for g in own['items'])
                 record['guidance'] = own
-            return data
-        text = read(index, a.riferimenti, a.max_chars, a.offset, a.verifica, False, a.vicini, a.sezione, role=role)
-        refs = [r['ref'] for r in data if not str(r.get('ref', '')).startswith('table:') and r.get('status') != 'skipped_twin']
+            return res
+        refs = metrics.get('prose_refs', [])
         relations = memory.related(index, refs, a.related_limit, role=role) if refs and not a.no_graph else None
-        return (guides.format_chain(guidance) if guidance else '') + (memory.format_related(relations) if relations else '') + text
+        return (guides.format_chain(guidance) if guidance else '') + (memory.format_related(relations) if relations else '') + res
     if a.command == 'guida':
         if a.list_all:
             return guides.listing(index, role=role)

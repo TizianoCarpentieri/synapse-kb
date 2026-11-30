@@ -125,7 +125,9 @@ def completeness(db, index, scope):
               'tabular_sources': tabular_sources, 'skipped_twins': skipped_twins,
               'not_extracted': unread, 'with_gaps': gaps, 'changed_since_index': changed, 'freshness_checked': checked,
               'complete': not (unread or gaps or changed) and checked}
-    result['statement'] = _statement(result)
+    concise = bool(scope.get('concise_statement'))
+    path_limit = 6 if scope.get('compact_coverage') else None
+    result['statement'] = _statement(result, concise=concise, path_limit=path_limit)
     if scope.get('compact_coverage'):
         fields = ('tabular_sources', 'skipped_twins', 'not_extracted', 'with_gaps', 'changed_since_index')
         result['path_counts'] = {key: len(result[key]) for key in fields}
@@ -137,25 +139,54 @@ def completeness(db, index, scope):
 
 
 def _some(paths, limit=6):
-    return ', '.join(paths[:limit]) + (f' (+{len(paths) - limit} more)' if len(paths) > limit else '')
+    if limit is None or len(paths) <= limit:
+        return ', '.join(paths)
+    return ', '.join(paths[:limit]) + f' (+{len(paths) - limit} more)'
 
 
-def _statement(c):
+def _statement(c, concise=False, path_limit=6):
+    if concise:
+        if c['complete']:
+            extra_parts = []
+            if c.get('tabular_sources'):
+                extra_parts.append(f"{len(c['tabular_sources'])} tabular in tables.sqlite")
+            if c.get('skipped_twins'):
+                extra_parts.append(f"{len(c['skipped_twins'])} skipped twins")
+            extra = (' (' + ', '.join(extra_parts) + ')') if extra_parts else ''
+            return (f"Counted on all {c['sources']} sources in scope ({c['passages']} passages){extra}; "
+                    'none changed since index.')
+        notes = []
+        if c['not_extracted']:
+            notes.append(f"{len(c['not_extracted'])} not read")
+        if c['with_gaps']:
+            notes.append(f"{len(c['with_gaps'])} with gaps")
+        if c['changed_since_index']:
+            notes.append(f"{len(c['changed_since_index'])} changed since index (run update)")
+        if not c['freshness_checked']:
+            notes.append('freshness not checked (run update --verifica)')
+        if c.get('tabular_sources'):
+            notes.append(f"{len(c['tabular_sources'])} tabular")
+        if c.get('skipped_twins'):
+            notes.append(f"{len(c['skipped_twins'])} skipped twins")
+        has_lists = bool(c['not_extracted'] or c['with_gaps'] or c['changed_since_index']
+                         or c.get('tabular_sources') or c.get('skipped_twins'))
+        suffix = ' Use --full for paths.' if has_lists else ''
+        return f"Counted on {c['read']} of {c['sources']} sources ({c['passages']} passages); " + ', '.join(notes) + '.' + suffix
     extra = ''
     if c.get('tabular_sources'):
-        extra += f" Tabular sources in tables.sqlite ({len(c['tabular_sources'])}): {_some(c['tabular_sources'])}."
+        extra += f" Tabular sources in tables.sqlite ({len(c['tabular_sources'])}): {_some(c['tabular_sources'], path_limit)}."
     if c.get('skipped_twins'):
-        extra += f" Skipped duplicate twins ({len(c['skipped_twins'])}): {_some(c['skipped_twins'])}."
+        extra += f" Skipped duplicate twins ({len(c['skipped_twins'])}): {_some(c['skipped_twins'], path_limit)}."
     if c['complete']:
         return (f"Counted on all {c['sources']} sources in scope ({c['passages']} passages); "
                 f"none changed since the index was built. Files added after the last update are not included.{extra}")
     parts = [f"Counted on {c['read']} of {c['sources']} sources ({c['passages']} passages)."]
     if c['not_extracted']:
-        parts.append('NOT READ: ' + _some(c['not_extracted']) + '.')
+        parts.append('NOT READ: ' + _some(c['not_extracted'], path_limit) + '.')
     if c['with_gaps']:
-        parts.append('Read with gaps (pages without text, unread parts, tracked changes): ' + _some(c['with_gaps']) + '.')
+        parts.append('Read with gaps (pages without text, unread parts, tracked changes): ' + _some(c['with_gaps'], path_limit) + '.')
     if c['changed_since_index']:
-        parts.append('CHANGED SINCE THE INDEX, counts describe the earlier text: ' + _some(c['changed_since_index']) + '. Run update.')
+        parts.append('CHANGED SINCE THE INDEX, counts describe the earlier text: ' + _some(c['changed_since_index'], path_limit) + '. Run update.')
     if not c['freshness_checked']:
         parts.append('Sources were not compared with the index (too many for one call): run update --verifica.')
     return ' '.join(parts) + ' The counts below do not cover what is listed here.' + extra
@@ -455,6 +486,7 @@ def inventory(index, facet=None, key=None, value=None, scope='root', limit=100, 
                              + ('' if (role is not None and role.exposure.get('readings', False) is False) else readings.lens_hint(db)) + '.')
         scope = scope_of(db, scope, role=role)
         scope['compact_coverage'] = not full
+        scope['concise_statement'] = not full
         kind = FACETS[name]
         canonical = next(k for k, v in FACETS.items() if v == kind)
         if kind == 'field':

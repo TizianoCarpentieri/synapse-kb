@@ -26,7 +26,8 @@ import unicodedata
 import zipfile
 from xml.etree import ElementTree as ET
 
-from .common import DOMAIN_GENERIC, AtlasError, clean, digest, json_text, query_words, stem_prefix
+from .common import (DOMAIN_GENERIC, SNAPSHOT_FOLDERS, AtlasError, clean, digest,
+                     in_snapshot_folder, json_text, query_words, stem_prefix)
 from .extract import R, S, archive, encoding as detect_encoding, relationships, xml as read_xml
 
 TABLES_DB = 'tables.sqlite'
@@ -75,7 +76,8 @@ CREATE TABLE IF NOT EXISTS tables_catalog (
     encoding TEXT NOT NULL DEFAULT 'utf-8',
     primary_key_cols TEXT NOT NULL DEFAULT '[]',
     warnings TEXT NOT NULL DEFAULT '[]',
-    built_at TEXT NOT NULL
+    built_at TEXT NOT NULL,
+    is_snapshot INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS table_columns (
     table_name TEXT NOT NULL,
@@ -145,6 +147,9 @@ def connect_tables(index: Path, write: bool = False):
         except sqlite3.OperationalError:
             pass
         db.executescript(META_SQL)
+        cols = {r[1] for r in db.execute('PRAGMA table_info(tables_catalog)')}
+        if 'is_snapshot' not in cols:
+            db.execute('ALTER TABLE tables_catalog ADD COLUMN is_snapshot INTEGER NOT NULL DEFAULT 0')
         db.execute('PRAGMA cache_size=-48000')
         db.execute('PRAGMA temp_store=FILE')
         db.execute('INSERT OR REPLACE INTO meta VALUES("schema", ?)', (SCHEMA_VERSION,))
@@ -728,6 +733,34 @@ def ensure_vocab(index: Path) -> bool:
     return True
 
 
+def sync_snapshot_flags(index: Path, folders=SNAPSHOT_FOLDERS) -> int:
+    """Update `tables_catalog.is_snapshot` in place for all indexed tables."""
+    if not has_tables(index):
+        return 0
+    with connect_tables(index, write=True) as tdb:
+        tdb.execute('BEGIN IMMEDIATE')
+        updated = 0
+        for r in tdb.execute('SELECT name, source_path, is_snapshot FROM tables_catalog').fetchall():
+            flag = 1 if in_snapshot_folder(r['source_path'], folders) else 0
+            if r['is_snapshot'] != flag:
+                tdb.execute('UPDATE tables_catalog SET is_snapshot=? WHERE name=?', (flag, r['name']))
+                updated += 1
+        tdb.commit()
+        return updated
+
+
+def _read_snapshot_folders(index: Path):
+    atlas_db = Path(index) / 'atlas.sqlite'
+    if not atlas_db.is_file():
+        return SNAPSHOT_FOLDERS
+    try:
+        from .index import connect, snapshot_folders
+        with connect(index) as db:
+            return snapshot_folders(db)
+    except (AtlasError, sqlite3.Error, OSError):
+        return SNAPSHOT_FOLDERS
+
+
 class _TermIndex:
     """Which candidate tables can match the query, read from `table_vocab` in one pass."""
 
@@ -1084,11 +1117,16 @@ def _ingest_stream(tdb, table_name: str, source_path: str, source_sha: str, shee
         actual_fts = fts_table
 
     built_at = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+    is_snap = 1 if in_snapshot_folder(source_path, SNAPSHOT_FOLDERS) else 0
     tdb.execute(
-        'INSERT INTO tables_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO tables_catalog('
+        'name, data_table, fts_table, source_path, source_sha, sheet, '
+        'row_count, col_count, header_row, delimiter, encoding, '
+        'primary_key_cols, warnings, built_at, is_snapshot'
+        ') VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (table_name, data_table, actual_fts, source_path, source_sha, sheet,
          row_count, col_count, header_row, delimiter, enc,
-         json_text(key_candidates), json_text(warnings), built_at),
+         json_text(key_candidates), json_text(warnings), built_at, is_snap),
     )
     tdb.executemany(
         'INSERT INTO table_columns VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -1355,17 +1393,82 @@ def _resolve_col(cols: list[dict], wanted: str, table_label: str = '') -> dict:
 
 # --- Public query APIs -------------------------------------------------------
 
-def list_tables(index: Path, allowed_paths=None) -> dict:
+def _resolve_list_scope(index: Path, scope: str, allowed_paths=None) -> tuple[str, str]:
+    raw = (scope or '').strip()
+    if raw in ('', '.', 'root'):
+        return '', 'root'
+    if (Path(index) / 'atlas.sqlite').is_file():
+        from . import guides, view
+        role_obj = allowed_paths if hasattr(allowed_paths, 'allows_table') else None
+        loc = view.localize(index, [raw])[0]
+        prefix = guides.scope_of(index, loc, role=role_obj)
+        return prefix, (prefix or 'root')
+    norm = raw.replace('\\', '/').strip()
+    if norm.startswith('./'):
+        norm = norm[2:]
+    norm = norm.strip('/')
+    return norm, (norm or 'root')
+
+
+def list_tables(index: Path, allowed_paths=None, *, scope: str = '', offset: int = 0,
+                max_chars: int | None = None, full: bool | None = None) -> dict:
+    if offset < 0:
+        raise AtlasError('--offset must be non-negative.')
+    if max_chars is not None and not 600 <= max_chars <= 200000:
+        raise AtlasError('--max-chars must be 600–200000.')
+    effective_full = (max_chars is None) if full is None else bool(full)
+    budget = max_chars if max_chars is not None else (None if effective_full else 8000)
+    scope_prefix, scope_label = _resolve_list_scope(index, scope, allowed_paths)
     if not has_tables(index):
-        return {'tables': [], 'joins': [], 'count': 0}
+        if offset > 0:
+            raise AtlasError('--offset out of range.')
+        return {
+            'tables': [], 'joins': [], 'count': 0, 'returned': 0, 'sources_count': 0,
+            'total_joins': 0, 'joins_omitted': 0, 'offset': 0, 'continua_offset': None,
+            'scope': scope_label, 'full': effective_full,
+        }
+    snap_folders = _read_snapshot_folders(index)
+    scope_in_snapshot = bool(scope_prefix and in_snapshot_folder(scope_prefix + '/_', snap_folders))
     with connect_tables(index) as tdb:
-        rows = [dict(r) for r in tdb.execute('SELECT * FROM tables_catalog ORDER BY name')
-                if _allowed(r['source_path'], allowed_paths, r['name'])]
-        visible = {r['name'] for r in rows}
-        items = []
-        for r in rows:
+        all_visible = [
+            dict(r) for r in tdb.execute('SELECT * FROM tables_catalog ORDER BY source_path, name')
+            if _allowed(r['source_path'], allowed_paths, r['name'])
+        ]
+        visible_all = {r['name'] for r in all_visible}
+        if scope_prefix:
+            scoped = [
+                r for r in all_visible
+                if r['source_path'] == scope_prefix or r['source_path'].startswith(scope_prefix + '/')
+            ]
+        else:
+            scoped = list(all_visible)
+
+        def _row_is_snap(r):
+            return int(r['is_snapshot']) if 'is_snapshot' in r else int(in_snapshot_folder(r['source_path'], snap_folders))
+
+        if not scope_in_snapshot:
+            scoped.sort(key=lambda r: (_row_is_snap(r), r['source_path'], r['name']))
+        else:
+            scoped.sort(key=lambda r: (r['source_path'], r['name']))
+
+        total_count = len(scoped)
+        if offset > total_count or (offset > 0 and total_count == 0):
+            raise AtlasError('--offset out of range.')
+        sources_count = len({r['source_path'] for r in scoped})
+        scoped_names = {r['name'] for r in scoped}
+
+        all_joins = [
+            dict(j) for j in tdb.execute('SELECT * FROM table_joins ORDER BY overlap_ratio DESC, left_table, right_table, left_col')
+            if j['left_table'] in visible_all and j['right_table'] in visible_all
+            and j['left_table'] < j['right_table']
+            and (j['left_table'] in scoped_names or j['right_table'] in scoped_names)
+        ]
+        total_joins = len(all_joins)
+        joins_cap = all_joins if effective_full else all_joins[:12]
+
+        def _build_item(r):
             cols = _table_columns(tdb, r['name'])
-            items.append({
+            return {
                 'name': r['name'],
                 'source_path': r['source_path'],
                 'source_sha': r['source_sha'],
@@ -1376,10 +1479,49 @@ def list_tables(index: Path, allowed_paths=None) -> dict:
                 'has_fts': bool(r['fts_table']),
                 'columns': [c['col_name'] for c in cols],
                 'warnings': json.loads(r['warnings']),
-            })
-        joins = [dict(j) for j in tdb.execute('SELECT * FROM table_joins ORDER BY left_table, right_table, left_col')
-                 if j['left_table'] in visible and j['right_table'] in visible and j['left_table'] < j['right_table']]
-        return {'tables': items, 'joins': joins, 'count': len(items)}
+            }
+
+        if budget is None:
+            items = [_build_item(r) for r in scoped[offset:]]
+            page_joins = joins_cap
+            continua_offset = None
+        else:
+            join_est = sum(len(json.dumps(j, ensure_ascii=False, indent=2)) + 6 for j in joins_cap)
+            join_reserve = min(join_est, budget // 3) if (joins_cap and offset == 0) else 0
+            tables_limit = max(240, budget - 260 - join_reserve)
+            items, used = [], 0
+            for r in scoped[offset:]:
+                item = _build_item(r)
+                item_len = len(json.dumps(item, ensure_ascii=False, indent=2)) + 6
+                if items and used + item_len > tables_limit:
+                    break
+                items.append(item)
+                used += item_len
+            cursor = offset + len(items)
+            continua_offset = cursor if cursor < total_count else None
+            page_joins = []
+            joins_room = max(0, budget - 260 - used)
+            j_used = 0
+            for j in joins_cap:
+                j_len = len(json.dumps(j, ensure_ascii=False, indent=2)) + 6
+                if j_used + j_len > joins_room:
+                    break
+                page_joins.append(j)
+                j_used += j_len
+
+        return {
+            'tables': items,
+            'joins': page_joins,
+            'count': total_count,
+            'returned': len(items),
+            'sources_count': sources_count,
+            'total_joins': total_joins,
+            'joins_omitted': max(0, total_joins - len(page_joins)),
+            'offset': offset,
+            'continua_offset': continua_offset,
+            'scope': scope_label,
+            'full': effective_full,
+        }
 
 
 def table_schema(index: Path, name: str, allowed_paths=None) -> dict:
@@ -2110,13 +2252,30 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
     from . import bridges as bridges_mod
     role_obj = allowed_paths if hasattr(allowed_paths, 'allows_table') else None
     matched_bridges = bridges_mod.match_query(index, query, role=role_obj)
-    hits = []
+    snap_folders = _read_snapshot_folders(index)
+    scope_in_snapshot = bool(scope_prefix and in_snapshot_folder(scope_prefix.rstrip('/') + '/_', snap_folders))
+    live_hits, snap_hits = [], []
     direct_tables = set()
     with connect_tables(index) as tdb:
         tables = [dict(r) for r in tdb.execute('SELECT * FROM tables_catalog ORDER BY row_count ASC')]
         columns = defaultdict(list)
         for r in tdb.execute('SELECT * FROM table_columns ORDER BY table_name, ord'):
             columns[r['table_name']].append(dict(r))
+
+        def _is_snap_tm(tm):
+            return int(tm['is_snapshot']) if 'is_snapshot' in tm else int(in_snapshot_folder(tm['source_path'], snap_folders))
+
+        # Keep visible_by_name in live-first order (unless scope is already inside a snapshot folder).
+        scoped_tables = []
+        for tm in tables:
+            if not _allowed(tm['source_path'], allowed_paths, tm['name']):
+                continue
+            if scope_prefix and not (tm['source_path'] == scope_prefix or tm['source_path'].startswith(scope_prefix.rstrip('/') + '/')):
+                continue
+            scoped_tables.append(tm)
+        if not scope_in_snapshot:
+            scoped_tables.sort(key=lambda tm: (_is_snap_tm(tm), tm['row_count'], tm['name']))
+
         # With the vocabulary, one B-tree lookup names the tables that can match; the others are not
         # opened at all. Without it (an index built before it existed) every table is probed.
         vocab = _TermIndex(tdb, tokens) if _ready_vocab(tdb) else None
@@ -2125,13 +2284,11 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
         if len(tokens) > 2 and len(specific) >= 2:
             generic = _collection_generic(index, specific)
             specific = [t for t in specific if t not in generic]
-        visible_by_name = {}
-        for tm in tables:
-            if not _allowed(tm['source_path'], allowed_paths, tm['name']):
-                continue
-            if scope_prefix and not (tm['source_path'] == scope_prefix or tm['source_path'].startswith(scope_prefix.rstrip('/') + '/')):
-                continue
-            visible_by_name[tm['name'].casefold()] = tm
+        visible_by_name = {tm['name'].casefold(): tm for tm in scoped_tables}
+        for tm in scoped_tables:
+            tm_snap = _is_snap_tm(tm)
+            if not scope_in_snapshot and tm_snap and len(live_hits) >= 6:
+                break
             cols = columns[tm['name']]
             sample_rows = []
             mode = ''
@@ -2202,7 +2359,7 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
             compact = [{c: clean(str(r[c]), 90) for c in display_cols} | {'_row': r['_rowid_src']} for r in sample_rows]
             q_used = probe_query_text if tm['fts_table'] else query
             q_escaped = q_used.replace('"', '\\"')
-            hits.append({
+            hit = {
                 'table': tm['name'],
                 'source_path': tm['source_path'],
                 'row_count': tm['row_count'],
@@ -2211,7 +2368,11 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                 'match_mode': mode,
                 'sample_rows': compact,
                 'command': f'table query {tm["name"]} "{q_escaped}"',
-            })
+            }
+            if not scope_in_snapshot and tm_snap:
+                snap_hits.append(hit)
+            else:
+                live_hits.append(hit)
 
         # Confirmed bridges targeting tables (`table_filter` or `terms`): append without starving direct hits.
         for b in matched_bridges:
@@ -2245,7 +2406,7 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                     continue
                 display_cols = [c['col_name'] for c in cols[:6]]
                 compact = [{c: clean(str(r[c]), 90) for c in display_cols} | {'_row': r['_rowid_src']} for r in sample_rows]
-                hits.append({
+                bhit = {
                     'table': tm['name'],
                     'source_path': tm['source_path'],
                     'row_count': tm['row_count'],
@@ -2253,7 +2414,11 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                     'via': b['via'],
                     'sample_rows': compact,
                     'command': f'table query {tm["name"]} ' + ' '.join(cmd_where),
-                })
+                }
+                if not scope_in_snapshot and _is_snap_tm(tm):
+                    snap_hits.append(bhit)
+                else:
+                    live_hits.append(bhit)
             elif b['target_kind'] == 'terms':
                 btoks = [t for t in query_words(b['target_spec']) if not t.startswith('atlasexact')]
                 if not btoks:
@@ -2282,7 +2447,7 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                     display_cols = [c['col_name'] for c in cols[:6]]
                     compact = [{c: clean(str(r[c]), 90) for c in display_cols} | {'_row': r['_rowid_src']} for r in sample_rows]
                     q_escaped = b['target_spec'].replace('"', '\\"')
-                    hits.append({
+                    bhit = {
                         'table': tm['name'],
                         'source_path': tm['source_path'],
                         'row_count': tm['row_count'],
@@ -2290,8 +2455,12 @@ def probe(index: Path, query: str, scope_prefix: str = '', limit: int = 3, allow
                         'via': b['via'],
                         'sample_rows': compact,
                         'command': f'table query {tm["name"]} "{q_escaped}"',
-                    })
-    return hits[:6]
+                    }
+                    if not scope_in_snapshot and _is_snap_tm(tm):
+                        snap_hits.append(bhit)
+                    else:
+                        live_hits.append(bhit)
+    return (live_hits + snap_hits)[:6]
 
 
 def overview_tables(index: Path, scope_prefix: str = '', allowed_paths=None) -> list[dict]:
@@ -2519,22 +2688,112 @@ def resolve_anchor(db, index: Path, binding: dict) -> dict:
 
 # --- Text formatters for CLI -------------------------------------------------
 
-def format_list(data: dict) -> str:
+def format_list(data: dict, max_chars: int = 8000, full: bool = False) -> str:
+    if not 600 <= max_chars <= 200000:
+        raise AtlasError('--max-chars must be 600–200000.')
+    scope = data.get('scope', 'root')
     if not data['tables']:
+        if scope and scope != 'root':
+            return f'No tabular sources indexed in scope "{scope}".\n'
         return 'No tabular sources indexed in this workspace.\n'
-    lines = [f'# Tables ({data["count"]})']
+    offset = int(data.get('offset', 0))
+    total_count = int(data.get('count', len(data['tables'])))
+    sources_count = int(data.get('sources_count') or len({t['source_path'] for t in data['tables']}))
+    joins = data.get('joins') or []
+    total_joins = int(data.get('total_joins', len(joins)))
+    shown_joins = joins if full else joins[:12]
+
+    scope_hdr = f' · scope {scope}' if scope and scope != 'root' else ''
+    off_hdr = f' · offset {offset}' if offset else ''
+    header = f'# Tables ({total_count} in {sources_count} file(s){scope_hdr}{off_hdr})'
+
+    # Pre-count tables per source_path within the current slice so multi-sheet files group compactly.
+    src_counts = Counter(t['source_path'] for t in data['tables'])
+    src_rows = defaultdict(int)
     for t in data['tables']:
+        src_rows[t['source_path']] += int(t['row_count'])
+
+    # Pre-render candidate joins block (capped to 12 unless full) and reserve up to 1/3 budget on page 1.
+    join_lines = [
+        f'- {j["left_table"]}.{j["left_col"]} = {j["right_table"]}.{j["right_col"]} '
+        f'({j["cardinality"]}, overlap {j["overlap_ratio"]:.0%})'
+        for j in shown_joins
+    ]
+    joins_est = (sum(len(ln) + 1 for ln in join_lines) + 80) if join_lines else 0
+    join_reserve = min(joins_est, max_chars // 3) if (join_lines and offset == 0) else 0
+    footer_reserve = 130
+    tables_budget = max(240, max_chars - footer_reserve - join_reserve)
+
+    lines = [header]
+    used = len(header) + 1
+    current_src = None
+    emitted = 0
+    for t in data['tables']:
+        src = t['source_path']
         pk = ', '.join(t['primary_key_cols']) or 'none'
         sheet = f' [sheet: {t["sheet"]}]' if t['sheet'] else ''
-        lines.append(
-            f'- {t["name"]}{sheet}: {t["row_count"]} rows, {t["col_count"]} cols, '
-            f'keys=[{pk}], fts={"yes" if t["has_fts"] else "no"}  ({t["source_path"]})'
+        fts_part = f', fts={"yes" if t["has_fts"] else "no"}' if full else ''
+        pending = []
+        if src_counts[src] > 1:
+            if src != current_src:
+                pending.append(f'- {src} ({src_counts[src]} tables, {src_rows[src]} rows):')
+            pending.append(f'  - {t["name"]}{sheet}: {t["row_count"]} rows, {t["col_count"]} cols, keys=[{pk}]{fts_part}')
+        else:
+            pending.append(f'- {src} → {t["name"]}{sheet}: {t["row_count"]} rows, {t["col_count"]} cols, keys=[{pk}]{fts_part}')
+        added_len = sum(len(ln) + 1 for ln in pending)
+        if emitted > 0 and used + added_len > tables_budget:
+            break
+        lines.extend(pending)
+        used += added_len
+        current_src = src
+        emitted += 1
+
+    next_offset = offset + emitted
+    has_more = next_offset < total_count
+    if not has_more and data.get('continua_offset') is not None:
+        next_offset = data['continua_offset']
+        has_more = True
+
+    footer_line = ''
+    if has_more:
+        scope_flag = f' --scope "{scope}"' if scope and scope != 'root' else ''
+        budget_flag = f' --max-chars {max_chars}' if max_chars != 8000 else ''
+        full_flag = ' --full' if full else ''
+        footer_line = (
+            f'More tables available ({emitted} shown from offset {offset} of {total_count}): '
+            f'repeat with --offset {next_offset}{scope_flag}{budget_flag}{full_flag}'
         )
-    if data['joins']:
-        lines.append('\nCandidate joins (origin=inferred_key):')
-        for j in data['joins']:
-            lines.append(f'- {j["left_table"]}.{j["left_col"]} = {j["right_table"]}.{j["right_col"]} '
-                         f'({j["cardinality"]}, overlap {j["overlap_ratio"]:.0%})')
+
+    if join_lines:
+        j_head = '\nCandidate joins (origin=inferred_key):'
+        foot_len = (len(footer_line) + 2) if footer_line else 0
+        more_j_reserve = 64
+        if used + len(j_head) + 1 + len(join_lines[0]) + 1 + foot_len <= max_chars:
+            lines.append(j_head)
+            used += len(j_head) + 1
+            emitted_joins = 0
+            for ln in join_lines:
+                if used + len(ln) + 1 + foot_len + more_j_reserve > max_chars:
+                    break
+                lines.append(ln)
+                used += len(ln) + 1
+                emitted_joins += 1
+            omitted_j = max(0, total_joins - emitted_joins)
+            if omitted_j > 0:
+                hint = 'raise --max-chars' if full else 'pass --full'
+                om_line = f'  … +{omitted_j} more candidate join(s): {hint}.'
+                if used + len(om_line) + 1 + foot_len <= max_chars:
+                    lines.append(om_line)
+                    used += len(om_line) + 1
+    elif total_joins > 0:
+        om_line = f'\nCandidate joins omitted ({total_joins}): pass --full or raise --max-chars.'
+        foot_len = (len(footer_line) + 2) if footer_line else 0
+        if used + len(om_line) + 1 + foot_len <= max_chars:
+            lines.append(om_line)
+            used += len(om_line) + 1
+
+    if footer_line:
+        lines.append('\n' + footer_line)
     return '\n'.join(lines) + '\n'
 
 

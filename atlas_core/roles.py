@@ -19,11 +19,19 @@ import json
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import threading
 import tomllib
 
 from .common import AtlasError, clean, safe_child
 
 ROLE_NAME_RE = re.compile(r'^[a-z][a-z0-9_-]{0,39}$')
+STRUCTURAL_LINK_KINDS = frozenset({
+    'eccezione_deroga',
+    'prerequisito_vincolo',
+    'biforcazione_caso',
+    'ambito_applicazione',
+    'sostituzione_versione',
+})
 INTERNAL_CANDIDATE_RE = re.compile(
     r'(?:^|/|_|-)(?:internal|intern[oaei]|servizio|operator[ei]?|staff|admin|bozz[ae]|drafts?|'
     r'privato|private|riservat[oaei]|confidential|ops|runbook|backoffice)(?:$|/|_|-|\.)',
@@ -36,7 +44,7 @@ PRESETS = {
         'description': 'External end-user consultation (read-only, isolated from internal docs and notes)',
         'visibility': {'include': ['**'], 'exclude': [], 'exclude_tables': []},
         'exposure': {
-            'notes': False, 'precedents': False, 'readings': False,
+            'notes': False, 'precedents': False, 'readings': False, 'explicit_links': 'visible_only',
             'workspace_guides': False, 'allow_guides': [], 'events': False,
         },
     },
@@ -45,7 +53,7 @@ PRESETS = {
         'description': 'Internal team consultation (read-only, visible-only notes/precedents/readings and guides)',
         'visibility': {'include': ['**'], 'exclude': [], 'exclude_tables': []},
         'exposure': {
-            'notes': 'visible_only', 'precedents': 'visible_only', 'readings': 'visible_only',
+            'notes': 'visible_only', 'precedents': 'visible_only', 'readings': 'visible_only', 'explicit_links': 'visible_only',
             'workspace_guides': True, 'allow_guides': [], 'events': False,
         },
     },
@@ -54,7 +62,7 @@ PRESETS = {
         'description': 'Workspace administrator (full read/write access across collection)',
         'visibility': {'include': ['**'], 'exclude': [], 'exclude_tables': []},
         'exposure': {
-            'notes': True, 'precedents': True, 'readings': True,
+            'notes': True, 'precedents': True, 'readings': True, 'explicit_links': True,
             'workspace_guides': True, 'allow_guides': [], 'events': True,
         },
     },
@@ -219,6 +227,25 @@ class Role:
             return False
         return all(self.allows_path(a.get('path', '')) for a in anchors)
 
+    def explicit_link_mode(self, note: dict, src_path: str, dst_path: str) -> str | None:
+        """Exposure mode for a `manual_edges` link backed by `note` (Constraint R2).
+
+        Returns `'full'` when the note itself is visible, `'sanitized'` when notes are
+        hidden but a confirmed structural link between visible endpoints may be exposed
+        with source-derived destination heading/excerpt only (never note title/body/id),
+        or `None` when the link must stay hidden.
+        """
+        mode = self.exposure.get('explicit_links', 'visible_only')
+        if mode is False:
+            return None
+        if not (self.allows_path(src_path) and self.allows_path(dst_path)):
+            return None
+        if self.allows_note(note):
+            return 'full'
+        if note.get('status') != 'confirmed' or note.get('kind') not in STRUCTURAL_LINK_KINDS:
+            return None
+        return 'sanitized'
+
     def visible_sids(self, db) -> set[int]:
         return {
             r['id'] for r in db.execute('SELECT id, path FROM sources')
@@ -302,7 +329,7 @@ def load_role(index: Path, name: str | None) -> Role | None:
 
     exp_raw = raw.get('exposure') or {}
     exposure = dict(preset['exposure'])
-    for key in ('notes', 'precedents', 'readings'):
+    for key in ('notes', 'precedents', 'readings', 'explicit_links'):
         if key in exp_raw:
             exposure[key] = _validate_exposure_tri(exp_raw[key], key)
     for key in ('workspace_guides', 'events'):
@@ -335,6 +362,73 @@ def load_role(index: Path, name: str | None) -> Role | None:
         rules_file=rules_file,
         workspace=ws,
     )
+
+
+class RoleReloader:
+    """Hot-reload a bound `Role` via an `(mtime_ns, size)` cache on `roles/<name>.toml`.
+
+    Keeps `role_name` immutable for the session, forbids any `readonly -> admin`
+    escalation, and fails closed if the role file disappears or contains invalid TOML.
+    """
+
+    def __init__(self, index: Path, role_name: str | None):
+        self._index = Path(index)
+        self._file_role_name = role_name.strip() if role_name else None
+        self._path: Path | None = None
+        self._sig: tuple[int, int] | None = None
+        self._role: Role | None = None
+        self._initial_name: str | None = None
+        self._locked_readonly = False
+        self._lock = threading.Lock()
+        if self._file_role_name:
+            initial = load_role(self._index, self._file_role_name)
+            base = roles_dir(self._index)
+            if base is None or initial is None:
+                raise AtlasError('Unknown role: ' + self._file_role_name)
+            self._path = safe_child(base, self._file_role_name + '.toml')
+            st = self._path.stat()
+            self._sig = (st.st_mtime_ns, st.st_size)
+            self._role = initial
+            self._initial_name = initial.name
+            self._locked_readonly = initial.is_readonly
+
+    @property
+    def role_name(self) -> str | None:
+        return self._initial_name
+
+    @property
+    def file_role_name(self) -> str | None:
+        return self._file_role_name
+
+    @property
+    def locked_readonly(self) -> bool:
+        return self._locked_readonly
+
+    def current(self) -> Role | None:
+        if self._file_role_name is None or self._path is None:
+            return None
+        with self._lock:
+            try:
+                st = self._path.stat()
+            except OSError as exc:
+                raise AtlasError(f'Role configuration unavailable: {self._file_role_name}') from exc
+            sig = (st.st_mtime_ns, st.st_size)
+            if sig == self._sig and self._role is not None:
+                return self._role
+            reloaded = load_role(self._index, self._file_role_name)
+            if reloaded is None:
+                raise AtlasError(f'Role configuration unavailable: {self._file_role_name}')
+            if self._locked_readonly and reloaded.is_admin:
+                raise AtlasError(
+                    f'Role reload refused: readonly session "{self._file_role_name}" cannot escalate to admin.'
+                )
+            if reloaded.name != self._initial_name:
+                raise AtlasError(
+                    f'Role reload refused: bound role name "{self._initial_name}" cannot change to "{reloaded.name}".'
+                )
+            self._role = reloaded
+            self._sig = sig
+            return self._role
 
 
 def list_roles(index: Path) -> list[dict]:
@@ -421,6 +515,7 @@ def init_role(index: Path, name: str, preset: str = 'external', *, permission: s
         f'notes = {_toml_val(exp["notes"])}',
         f'precedents = {_toml_val(exp["precedents"])}',
         f'readings = {_toml_val(exp["readings"])}',
+        f'explicit_links = {_toml_val(exp["explicit_links"])}',
         f'workspace_guides = {_toml_val(exp["workspace_guides"])}',
         f'allow_guides = {_toml_val(exp["allow_guides"])}',
         f'events = {_toml_val(exp["events"])}',
@@ -467,7 +562,7 @@ def preview_role(index: Path, name: str) -> dict:
                 if role.allows_path(r['src_path']) and not role.allows_path(r['dst_path']):
                     blocked_edges.append(dict(r))
 
-    all_tables = tables.list_tables(index)
+    all_tables = tables.list_tables(index, full=True)
     vis_tables = [t for t in all_tables['tables'] if role.allows_table(t['name'], t['source_path'])]
     hid_tables = [t for t in all_tables['tables'] if not role.allows_table(t['name'], t['source_path'])]
     vis_tnames = {t['name'] for t in vis_tables}

@@ -15,7 +15,7 @@ from collections import Counter
 from pathlib import Path
 
 from .common import (AtlasError, SCHEMA, SNAPSHOT_FOLDERS, VERSION, PROFILES, DEFAULT_PROFILE,
-                     clean, digest, json_text, keywords, safe_child, search_body, sha_file)
+                     clean, digest, in_snapshot_folder, json_text, keywords, safe_child, search_body, sha_file)
 from .extract import extract
 from . import census, hygiene, tables
 
@@ -29,7 +29,8 @@ SQL = '''
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sources(
  id INTEGER PRIMARY KEY AUTOINCREMENT,path TEXT UNIQUE NOT NULL,sha TEXT,size INTEGER,mtime INTEGER,
- cache TEXT,status TEXT NOT NULL,warnings TEXT NOT NULL,kind TEXT,root_node INTEGER,words INTEGER DEFAULT 0);
+ cache TEXT,status TEXT NOT NULL,warnings TEXT NOT NULL,kind TEXT,root_node INTEGER,words INTEGER DEFAULT 0,
+ is_snapshot INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS nodes(
  id INTEGER PRIMARY KEY AUTOINCREMENT,sid INTEGER,parent INTEGER,ord INTEGER DEFAULT 0,
  title TEXT NOT NULL DEFAULT '',label TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL,
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS census(
  start INTEGER NOT NULL,end INTEGER NOT NULL,digest TEXT NOT NULL DEFAULT '',extra TEXT NOT NULL DEFAULT '{}');
 CREATE INDEX IF NOT EXISTS census_facet ON census(facet,key,value);
 CREATE INDEX IF NOT EXISTS census_source ON census(sid,facet);
+CREATE INDEX IF NOT EXISTS census_scope_facet ON census(sid,facet,key,value);
 CREATE INDEX IF NOT EXISTS census_target ON census(target) WHERE target IS NOT NULL;
 CREATE TABLE IF NOT EXISTS bridges(
  id INTEGER PRIMARY KEY AUTOINCREMENT,uid TEXT UNIQUE NOT NULL,phrases TEXT NOT NULL,
@@ -82,6 +84,10 @@ def connect(index: Path, write=False):
         except sqlite3.OperationalError:
             pass
         db.executescript(SQL)
+        cols = {r[1] for r in db.execute('PRAGMA table_info(sources)')}
+        if 'is_snapshot' not in cols:
+            db.execute('ALTER TABLE sources ADD COLUMN is_snapshot INTEGER NOT NULL DEFAULT 0')
+            db.commit()
         db.execute('PRAGMA cache_size=-24000')
         db.execute('PRAGMA temp_store=FILE')
     else:
@@ -103,6 +109,25 @@ def snapshot_folders(db):
     """Folder names whose copies rank last in related evidence (workspace setting, else the default)."""
     stored = meta(db, 'snapshot_folders')
     return tuple(json.loads(stored)) if stored is not None else SNAPSHOT_FOLDERS
+
+
+def sync_snapshot_flags(db, output=None, folders=None):
+    """Update `sources.is_snapshot`, `meta('has_snapshots')`, and `tables_catalog.is_snapshot` in place."""
+    names = snapshot_folders(db) if folders is None else tuple(folders)
+    has_snap = False
+    updates = []
+    for row in db.execute('SELECT id, path, is_snapshot FROM sources').fetchall():
+        flag = 1 if in_snapshot_folder(row['path'], names) else 0
+        if flag:
+            has_snap = True
+        if row['is_snapshot'] != flag:
+            updates.append((flag, row['id']))
+    if updates:
+        db.executemany('UPDATE sources SET is_snapshot=? WHERE id=?', updates)
+    set_meta(db, 'has_snapshots', '1' if has_snap else '0')
+    if output is not None and tables.has_tables(output):
+        tables.sync_snapshot_flags(output, names)
+    return has_snap
 
 
 def reference(db, nid, prefix='n'):
@@ -614,6 +639,7 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
             tables.detect_joins(output)
         tables.ensure_vocab(output)  # no-op unless the vocabulary is missing or of another version
         rebuild_directories(db, config['fanout'])
+        sync_snapshot_flags(db, output)
         set_meta(db, 'twin_aliases', json_text(twin_aliases))
         census_changed = meta(db, 'census') != census.VERSION
         if census_changed:

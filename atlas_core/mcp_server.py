@@ -113,15 +113,23 @@ TOOLS = [
            'all_matches': {'type': 'boolean', 'description': 'Enumerate every passage containing all terms, paginated.'},
            'offset': {'type': 'integer', 'minimum': 0}, 'edition': {'type': 'string'}}, ['query']),
     _tool('read', 'Read passages with heading context, source SHA-256, byte range and continuation offset. '
-          'Related evidence (exceptions, prerequisites, notes) is returned per record. Follow continua_offset.',
+          'Related evidence (exceptions, prerequisites, notes) is returned per record. `offset` is a UTF-8 byte cursor '
+          'to copy from `continua_offset` (NOT a line number; for lines pass `path:LINE`).',
           {'references': REFS, 'neighbors': {'type': 'integer', 'minimum': 0, 'maximum': 3},
-           'offset': {'type': 'integer', 'minimum': 0}, 'max_chars': {'type': 'integer', 'minimum': 600, 'maximum': 1000000},
+           'offset': {'type': 'integer', 'minimum': 0,
+                      'description': 'UTF-8 byte offset within the reference (copy from continua_offset; NOT a line number — for lines use path:LINE).'},
+           'max_chars': {'type': 'integer', 'minimum': 600, 'maximum': 1000000},
            'section': {'type': 'boolean', 'description': 'Read the whole section containing each passage.'},
            'verify': {'type': 'boolean', 'description': 'Re-hash the source file before reading.'}}, ['references']),
     _tool('explore', 'Structural map of a folder, document or heading: children with references.',
           {'reference': REF, 'offset': {'type': 'integer', 'minimum': 0},
            'max_chars': {'type': 'integer', 'minimum': 600, 'maximum': 100000}}),
-    _tool('table_list', 'List indexed tabular datasets in tables.sqlite with row/column counts, keys, candidate joins and source hashes.'),
+    _tool('table_list', 'List indexed tabular datasets in tables.sqlite grouped by source with row/column counts, '
+          'keys, and candidate joins (capped to top 12 unless full=true). Supports scope filtering and pagination.',
+          {'scope': REF,
+           'offset': {'type': 'integer', 'minimum': 0, 'description': 'Zero-based table list index for pagination (copy from continua_offset).'},
+           'max_chars': {'type': 'integer', 'minimum': 600, 'maximum': 200000, 'description': 'Maximum output character budget (default 8000).'},
+           'full': {'type': 'boolean', 'description': 'Include all candidate joins instead of capping to top 12.'}}),
     _tool('table_schema', 'Inspect column types, original headers, distinct counts, non_numeric_rows, top filter values and candidate joins of one table.',
           {'table': {'type': 'string'}}, ['table']),
     _tool('table_query', 'Filter-aware full-text and structured SQL query over a tabular dataset (with optional joins, grouping, sorting, range filters and outside_filter check).',
@@ -270,7 +278,8 @@ def _argv(name, a):
     if name == 'explore':
         return ['esplora', a.get('reference', 'root')] + flag('offset', '--offset') + flag('max_chars', '--max-chars')
     if name == 'table_list':
-        return ['tabella', 'list']
+        return (['tabella', 'list'] + flag('scope', '--ambito') + flag('offset', '--offset')
+                + flag('max_chars', '--max-chars') + (['--completo'] if a.get('full') else []))
     if name == 'table_schema':
         return ['tabella', 'schema', a['table']]
     if name in ('table_query', 'table_count'):
@@ -349,7 +358,7 @@ class Server:
         from . import roles
         self.index = Path(index)
         self.workspace = Path(workspace) if workspace else None
-        self.role = roles.load_role(self.index, role_name)
+        self._role_reloader = roles.RoleReloader(self.index, role_name)
         self.session_id = 'mcp-' + uuid.uuid4().hex[:12]
         self.stdin = stdin or sys.stdin.buffer
         self.stdout = stdout or sys.stdout.buffer
@@ -359,37 +368,44 @@ class Server:
         self.seen = 0
         self.stop = threading.Event()
 
+    @property
+    def role(self):
+        return self._role_reloader.current()
+
     def allowed_tools(self):
+        role = self.role
+        readonly = self._role_reloader.locked_readonly or bool(role is not None and role.is_readonly)
         out = []
         for t in TOOLS:
             name = t['name']
             if name == 'update' and not self.workspace:
                 continue
-            if self.role is not None:
-                if self.role.is_readonly:
+            if role is not None:
+                if readonly:
                     if name in ADMIN_ONLY_TOOLS:
                         continue
                     if not t['annotations']['readOnlyHint'] and name not in READONLY_EXTRA_TOOLS:
                         continue
-                if name == 'events' and not self.role.allows_events:
+                if name == 'events' and not role.allows_events:
                     continue
-                if name in ('notes', 'review_bindings') and self.role.exposure.get('notes', False) is False and self.role.exposure.get('precedents', False) is False:
+                if name in ('notes', 'review_bindings') and role.exposure.get('notes', False) is False and role.exposure.get('precedents', False) is False:
                     continue
-                if name == 'compare_precedent' and self.role.exposure.get('precedents', False) is False:
+                if name == 'compare_precedent' and role.exposure.get('precedents', False) is False:
                     continue
-                if name in ('study', 'insights') and self.role.exposure.get('readings', False) is False:
+                if name in ('study', 'insights') and role.exposure.get('readings', False) is False:
                     continue
             out.append(t)
         return out
 
     def allowed_resources(self):
+        role = self.role
         out = []
         for r in RESOURCES:
             uri = r['uri']
-            if self.role is not None:
-                if uri == 'synapse://events' and not self.role.allows_events:
+            if role is not None:
+                if uri == 'synapse://events' and not role.allows_events:
                     continue
-                if uri == 'synapse://notes' and self.role.exposure.get('notes', False) is False and self.role.exposure.get('precedents', False) is False:
+                if uri == 'synapse://notes' and role.exposure.get('notes', False) is False and role.exposure.get('precedents', False) is False:
                     continue
             out.append(r)
         return out
@@ -428,6 +444,9 @@ class Server:
         except LookupError as exc:
             result = None
             error = {'code': -32601, 'message': str(exc)}
+        except AtlasError as exc:
+            result = None
+            error = {'code': -32000, 'message': 'Synapse KB: ' + str(exc)}
         else:
             error = None
         if 'id' not in message:
@@ -479,8 +498,9 @@ class Server:
 
     def root_guidance(self):
         from . import guides
+        role = self.role
         try:
-            return '\n\n' + guides.system_guidance(self.index, self.role)
+            return '\n\n' + guides.system_guidance(self.index, role)
         except (AtlasError, OSError, sqlite3.Error):
             return ''
 
@@ -491,9 +511,10 @@ class Server:
 
     def resource(self, uri):
         from . import memory
+        role = self.role
         self.resource_name(uri)
         if uri == 'synapse://notes':
-            return {'notes': memory.notes(self.index, role=self.role)}
+            return {'notes': memory.notes(self.index, role=role)}
         if uri == 'synapse://events':
             last = events.read(self.index, 0, 1)['last_seq']
             return events.read(self.index, max(0, last - 50), 50)
@@ -501,10 +522,11 @@ class Server:
 
     def engine(self, name, arguments):
         from . import cli
-        role_flag = ['--role', self.role.name] if self.role is not None else []
+        role = self.role
+        role_flag = ['--role', self._role_reloader.file_role_name] if role is not None else []
         if name == 'update':
-            if self.role is not None and self.role.is_readonly:
-                raise AtlasError('Operation not permitted for readonly role: ' + self.role.name)
+            if role is not None and (role.is_readonly or self._role_reloader.locked_readonly):
+                raise AtlasError('Operation not permitted for readonly role: ' + role.name)
             if not self.workspace:
                 raise AtlasError('This server was started without --workspace; update is unavailable.')
             argv = ['aggiorna', '--workspace', str(self.workspace), '--quiet'] + role_flag + (['--verifica'] if arguments.get('verify') else [])
@@ -516,7 +538,7 @@ class Server:
                 args = cli.parser().parse_args(argv)
         except SystemExit:
             raise AtlasError('Invalid arguments: ' + captured.getvalue().strip().splitlines()[-1])
-        return cli.run(args) if name == 'update' else cli.dispatch(args, self.index)
+        return cli.run(args) if name == 'update' else cli.dispatch(args, self.index, role=role)
 
     def tool(self, name, arguments):
         try:

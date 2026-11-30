@@ -337,13 +337,17 @@ def related(index, selectors, limit=6, role=None):
         vis_sids = role.visible_sids(db) if role is not None else None
         ids = set()
         checked = {}
+        node_paths = {}
         for selector in selectors:
             node = resolve(db, selector, role=role)
             if node['sid']:
                 if node['sid'] not in checked:
-                    checked[node['sid']] = check_source(db, index, node['sid'], verify=True)
-                ids.update(r[0] for r in db.execute('SELECT id FROM nodes WHERE sid=? AND kind="passage" AND start>=? AND start<?',
-                                                   (node['sid'], node['start'], node['end'])))
+                    checked[node['sid']] = check_source(db, index, node['sid'], verify=True, use_cache=True)
+                src_path = checked[node['sid']]['path']
+                for r in db.execute('SELECT id FROM nodes WHERE sid=? AND kind="passage" AND start>=? AND start<?',
+                                    (node['sid'], node['start'], node['end'])):
+                    ids.add(r[0])
+                    node_paths[r[0]] = src_path
         if not ids:
             return result
         slots = ','.join('?' for _ in ids)
@@ -372,28 +376,49 @@ def related(index, selectors, limit=6, role=None):
         for row in db.execute(query, tuple(sorted(ids)) * 2):
             if (row['dst'], row['kind']) in seen:
                 continue
-            seen.add((row['dst'], row['kind']))
-            if row['note_id']:
-                note = db.execute('SELECT * FROM shared_notes WHERE id=?', (row['note_id'],)).fetchone()
-                if not eligible(note) or (role is not None and not role.allows_note(dict(note))):
-                    continue
             dst = db.execute('SELECT * FROM nodes WHERE id=?', (row['dst'],)).fetchone()
             if dst is None:
                 result['warnings'].append('Missing dependency target; rebuild the graph.')
                 continue
             if vis_sids is not None and dst['sid'] not in vis_sids:
                 continue
+            dst_row = db.execute('SELECT path FROM sources WHERE id=?', (dst['sid'],)).fetchone()
+            dst_path = dst_row['path'] if dst_row else ''
+            anchor = row['anchor']
+            cue = row['cue']
+            out_note_id = row['note_id']
+            link_mode = 'full'
+            if row['note_id']:
+                note = db.execute('SELECT * FROM shared_notes WHERE id=?', (row['note_id'],)).fetchone()
+                if note is None or not eligible(note):
+                    continue
+                if role is not None:
+                    src_path = node_paths.get(row['src'], '')
+                    link_mode = role.explicit_link_mode(dict(note), src_path, dst_path)
+                    if link_mode is None:
+                        continue
             try:
                 if dst['sid'] not in checked:
-                    checked[dst['sid']] = check_source(db, index, dst['sid'], verify=True)
+                    checked[dst['sid']] = check_source(db, index, dst['sid'], verify=True, use_cache=True)
                 source = checked[dst['sid']]
             except AtlasError:
                 result['warnings'].append('Dependency source changed or unavailable; run update.')
                 continue
+            if row['note_id'] and link_mode == 'sanitized':
+                # Constraint R2: never expose note.title, note.body, or note_id when notes are hidden.
+                crumbs = json.loads(dst['crumbs'] or '[]')
+                anchor = clean(' > '.join(crumbs) if crumbs else (dst['title'] or dst['label'] or Path(source['path']).name), 120)
+                try:
+                    raw_dst = read_bytes(db, index, source, dst['start'], dst['end']).decode('utf-8', errors='replace')
+                except AtlasError:
+                    raw_dst = dst['sample'] or ''
+                cue = clean(raw_dst, 220) or anchor
+                out_note_id = None
+            seen.add((row['dst'], row['kind']))
             records.append(dict(type='dependency', origin=row['origin'], kind=row['kind'],
                                 source_ref=reference(db, row['src']), target_ref=reference(db, row['dst']),
-                                path=source['path'], line=dst['line'], anchor=row['anchor'], cue=row['cue'],
-                                score=row['score'], status='candidate', note_id=row['note_id'],
+                                path=source['path'], line=dst['line'], anchor=anchor, cue=cue,
+                                score=row['score'], status='candidate', note_id=out_note_id,
                                 relation=row['relation'], evidence=json.loads(row['evidence'])))
         result['items'] = records[:limit]
         result['omitted'] = max(0, len(records) - limit)

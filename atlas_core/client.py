@@ -33,24 +33,31 @@ class SynapseClient:
             self.index = ws_path / '_atlas'
         if not (self.index / 'atlas.sqlite').is_file():
             raise AtlasError('Index missing. Run init or update first.')
-        self.role = roles.load_role(self.index, role)
+        self._role_reloader = roles.RoleReloader(self.index, role)
         self.session_id = session_id or ('py-' + uuid.uuid4().hex[:12])
 
     @property
+    def role(self) -> roles.Role | None:
+        return self._role_reloader.current()
+
+    @property
     def role_name(self) -> str | None:
-        return self.role.name if self.role is not None else None
+        return self._role_reloader.role_name
 
     @property
     def is_readonly(self) -> bool:
-        return bool(self.role is not None and self.role.is_readonly)
+        if self._role_reloader.locked_readonly:
+            return True
+        cur = self.role
+        return bool(cur is not None and cur.is_readonly)
 
     def system_guidance(self) -> str:
         """Return root + role guidance text suitable for a harness system prompt."""
         return guides.system_guidance(self.index, self.role)
 
-    def _log(self, **kwargs):
+    def _log(self, *, role=None, **kwargs):
         try:
-            telemetry.record_usage(self.index, role=self.role, session_id=self.session_id, **kwargs)
+            telemetry.record_usage(self.index, role=role, session_id=self.session_id, **kwargs)
         except (AtlasError, OSError, ValueError):
             pass
 
@@ -58,13 +65,15 @@ class SynapseClient:
                 max_chars: int = 9000, related_limit: int = 8,
                 graph: bool = True, guide: bool = True, as_json: bool = True):
         t0 = time.perf_counter()
+        role = self.role
         scope_loc = view.localize(self.index, [scope])[0]
         metrics = {}
         res = consult_mod.consult(
             self.index, query, scope_loc, limit, max_chars, related_limit,
-            graph, guide, as_json, role=self.role, metrics_out=metrics,
+            graph, guide, as_json, role=role, metrics_out=metrics,
         )
         self._log(
+            role=role,
             command='consult', query=query,
             filters=telemetry.redact_filters(self.index, scope=scope_loc),
             hit_count=metrics.get('hit_count', 0),
@@ -79,57 +88,75 @@ class SynapseClient:
     def search(self, query: str, *, scope: str = 'root', limit: int = 6,
                max_chars: int | None = None, as_json: bool = True):
         t0 = time.perf_counter()
+        role = self.role
         scope_loc = view.localize(self.index, [scope])[0]
-        data = view.find(self.index, query, scope_loc, limit, max_chars, True, role=self.role)
-        of = data.get('outside_filter')
+        metrics = {}
+        res = view.find(
+            self.index, query, scope_loc, limit, max_chars, as_json,
+            role=role, metrics_out=metrics,
+        )
+        of = metrics.get('outside_filter')
         self._log(
+            role=role,
             command='search', query=query,
             filters=telemetry.redact_filters(self.index, scope=scope_loc),
-            hit_count=len(data['risultati']),
-            conjunctive_hits=data.get('conjunctive_hits', 0),
+            hit_count=metrics.get('hit_count', 0),
+            conjunctive_hits=metrics.get('conjunctive_hits', 0),
             outside_filter_hits=of['elsewhere_allowed'] if of else 0,
             outside_locations=of.get('top_locations', []) if of else [],
             ms=(time.perf_counter() - t0) * 1000.0,
-            refs_read=[r['ref'] for r in data['risultati']],
+            refs_read=metrics.get('refs_read', []),
         )
-        if as_json:
-            return data
-        return view.find(self.index, query, scope_loc, limit, max_chars, False, role=self.role)
+        return res
 
     def read(self, references: list[str], *, section: bool = False, neighbors: int = 0,
              max_chars: int = 12000, offset: int = 0, verify: bool = False, as_json: bool = True):
         t0 = time.perf_counter()
+        role = self.role
         locs = view.localize(self.index, list(references))
-        data = view.read(self.index, locs, max_chars, offset, verify, True, neighbors, section, role=self.role)
-        self._log(
-            command='read', query='', filters={},
-            hit_count=len(data), conjunctive_hits=len(data),
-            ms=(time.perf_counter() - t0) * 1000.0,
-            refs_read=[r.get('ref', '') for r in data if r.get('ref')],
+        metrics = {}
+        res = view.read(
+            self.index, locs, max_chars, offset, verify, as_json, neighbors, section,
+            role=role, metrics_out=metrics,
         )
-        if as_json:
-            return data
-        return view.read(self.index, locs, max_chars, offset, verify, False, neighbors, section, role=self.role)
+        hit_count = metrics.get('hit_count', 0)
+        self._log(
+            role=role,
+            command='read', query='', filters={},
+            hit_count=hit_count, conjunctive_hits=hit_count,
+            ms=(time.perf_counter() - t0) * 1000.0,
+            refs_read=metrics.get('refs_read', []),
+        )
+        return res
 
     def overview(self, *args, scope: str = 'root', limit: int = 50, offset: int = 0,
                  max_chars: int = 6000, as_json: bool = True, full: bool = False, **kwargs):
+        role = self.role
         scope_loc = view.localize(self.index, [scope])[0]
         for key in ('to', 'source'):  # absolute paths of original files, as the CLI accepts them
             if kwargs.get(key):
                 kwargs[key] = view.localize(self.index, [kwargs[key]])[0]
         if not args:
-            return overview.summary(self.index, scope_loc, max_chars, as_json, role=self.role, full=full)
-        data = overview.inventory(self.index, *args, scope=scope_loc, limit=limit, offset=offset, role=self.role, full=full, **kwargs)
+            return overview.summary(self.index, scope_loc, max_chars, as_json, role=role, full=full)
+        data = overview.inventory(self.index, *args, scope=scope_loc, limit=limit, offset=offset, role=role, full=full, **kwargs)
         return data if as_json else overview.render(data, max_chars)
 
     def explore(self, reference: str = 'root', *, offset: int = 0, max_chars: int | None = None) -> dict:
+        role = self.role
         selector = view.localize(self.index, [reference])[0]
-        data = view.explore(self.index, selector, max_chars, offset, as_json=True, role=self.role)
-        path = guides.scope_of(self.index, selector, role=self.role)
-        return data | {'guidance': guides.chain(self.index, [path], role=self.role)}
+        data = view.explore(self.index, selector, max_chars, offset, as_json=True, role=role)
+        path = guides.scope_of(self.index, selector, role=role)
+        return data | {'guidance': guides.chain(self.index, [path], role=role)}
 
-    def table_list(self) -> dict:
-        return tables.list_tables(self.index, allowed_paths=self.role)
+    def table_list(self, *, scope: str = '', offset: int = 0,
+                   max_chars: int | None = 8000, full: bool = False) -> dict:
+        role = self.role
+        scope_loc = view.localize(self.index, [scope])[0] if scope and scope not in ('.', 'root') else scope
+        budget = max_chars if max_chars is not None else (200000 if full else 8000)
+        return tables.list_tables(
+            self.index, allowed_paths=role, scope=scope_loc,
+            offset=offset, max_chars=budget, full=full,
+        )
 
     def table_schema(self, name: str) -> dict:
         return tables.table_schema(self.index, name, allowed_paths=self.role)
@@ -138,14 +165,16 @@ class SynapseClient:
                     min_vals=(), max_vals=(), joins=(), group_by: str | None = None,
                     sort: str | None = None, limit: int = 20, offset: int = 0,
                     max_chars: int = 8000) -> dict:
+        role = self.role
         data = tables.query_table(
             self.index, name, text=query, where=where, exact=exact,
             min_vals=min_vals, max_vals=max_vals, joins=joins,
             group_by=group_by, sort=sort, limit=limit, offset=offset,
-            max_chars=max_chars, allowed_paths=self.role,
+            max_chars=max_chars, allowed_paths=role,
         )
         of = data.get('outside_filter')
         self._log(
+            role=role,
             command='table_query', query=query or '',
             filters=telemetry.redact_filters(self.index, table=name, where=where, min_vals=min_vals, max_vals=max_vals, joins=joins),
             hit_count=data['returned'], conjunctive_hits=data.get('conjunctive_hits', data['returned']),
@@ -158,13 +187,15 @@ class SynapseClient:
     def table_count(self, name: str, query: str | None = None, *, where=(), exact: bool = False,
                     min_vals=(), max_vals=(), joins=(), by: str | None = None,
                     stats: str | None = None, limit: int = 50) -> dict:
+        role = self.role
         data = tables.count_table(
             self.index, name, text=query, where=where, exact=exact,
             min_vals=min_vals, max_vals=max_vals, joins=joins,
-            by=by, stats=stats, limit=limit, allowed_paths=self.role,
+            by=by, stats=stats, limit=limit, allowed_paths=role,
         )
         of = data.get('outside_filter')
         self._log(
+            role=role,
             command='table_count', query=query or '',
             filters=telemetry.redact_filters(self.index, table=name, where=where, min_vals=min_vals, max_vals=max_vals, joins=joins),
             hit_count=data['count'], conjunctive_hits=data['count'],
@@ -192,12 +223,14 @@ class SynapseClient:
             'table_list', 'table_schema', 'table_query', 'table_count',
             'status', 'flag_for_review',
         }
+        role = self.role
+        readonly = self._role_reloader.locked_readonly or bool(role is not None and role.is_readonly)
         out = []
         for t in TOOLS:
             name = t['name']
             if name not in supported:
                 continue
-            if self.is_readonly:
+            if readonly:
                 if name in ADMIN_ONLY_TOOLS:
                     continue
                 if not t['annotations']['readOnlyHint'] and name not in READONLY_EXTRA_TOOLS:
@@ -243,7 +276,13 @@ class SynapseClient:
         if name == 'guide':
             return guides.show(self.index, args.get('scope', 'root'), role=self.role)
         if name == 'table_list':
-            return self.table_list()
+            full = bool(args.get('full', False))
+            return self.table_list(
+                scope=args.get('scope', ''),
+                offset=args.get('offset', 0),
+                max_chars=args.get('max_chars', 200000 if full else 8000),
+                full=full,
+            )
         if name == 'table_schema':
             return self.table_schema(args['table'])
         if name == 'table_query':

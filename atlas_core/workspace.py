@@ -121,7 +121,7 @@ the commands with the same launcher.
 | The question is about | Command |
 |---|---|
 | what the documents say on a topic | `python atlas.py consult "words of the question"` |
-| filtering, sorting, joining or counting large CSV/TSV/XLSX tables | `python atlas.py table list`, `table schema NAME`, `table query NAME "terms"`, `table count NAME` |
+| filtering, sorting, joining or counting large CSV/TSV/XLSX tables | `python atlas.py table list` (`--scope`, `--offset`, `--full`), `table schema NAME`, `table query NAME "terms"`, `table count NAME` |
 | the whole collection: how many, which ones, all those that, when, what is missing | `python atlas.py overview` |
 | something no document states in so many words: who the people are, what recurs, what changed | `python atlas.py study LENS`, then `python atlas.py overview LENS` |
 | what was concluded so far, and on which evidence | `python atlas.py insight` |
@@ -227,8 +227,11 @@ python atlas.py dependencies "path/to/file"
 - `explore [PATH or REF]`: the folder tree and headings, with guidance for that branch.
 - `search "terms"`: more candidates than consult reads; `--scope PATH` narrows it.
   A missing keyword is not proof that the topic is absent.
-- `read REF --section` or `--neighbors 1`; follow the `--offset` continuation it
-  prints, and say so if you stopped early. Normalized line numbers are not pages.
+- `read REF --section` or `--neighbors 1`; `--offset N` is a **UTF-8 byte offset**
+  to copy from `continua_offset` / `Continua: ... --offset N` (not a line number —
+  for a specific line pass `path:LINE`). Keep default `--max-chars` (`9000`–`12000`)
+  unless a single document needs more, and say so if you stopped early. Normalized
+  line numbers are not pages.
 - `dependencies REF --limit 1000`: every candidate link. `reference` links were
   stated by a document; `heuristic` links are lexical guesses; a score is a
   ranking, not a probability.

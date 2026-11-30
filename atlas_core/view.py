@@ -8,8 +8,10 @@ import re
 from pathlib import Path
 from urllib.parse import quote
 
-from .common import ACCOUNTED_STATES, AtlasError, EXTRACTED_STATES, GENERIC, STOP, clean, digest, keywords, safe_child, sha_file, slug, stem_prefix, terms, words, query_words
-from .index import connect, get_root, meta, reference
+from .common import (ACCOUNTED_STATES, AtlasError, EXTRACTED_STATES, GENERIC, STOP, clean, digest,
+                     in_snapshot_folder, keywords, safe_child, sha_file, sha_file_cached, slug, stem_prefix,
+                     terms, words, query_words)
+from .index import connect, get_root, meta, reference, snapshot_folders
 
 
 def _visible_folder(db, node, vis_sids):
@@ -84,7 +86,7 @@ def children(db, node):
     return db.execute('SELECT * FROM nodes WHERE parent=? ORDER BY ord,id', (node['id'],)).fetchall()
 
 
-def check_source(db, index, sid, verify=False):
+def check_source(db, index, sid, verify=False, *, use_cache=False):
     source = db.execute('SELECT * FROM sources WHERE id=?', (sid,)).fetchone()
     if not source:
         raise AtlasError('Fonte non registrata.')
@@ -94,11 +96,12 @@ def check_source(db, index, sid, verify=False):
     if not path.is_file():
         raise AtlasError('Fonte spostata o rimossa: ' + source['path'] + '. Eseguire prepara.')
     stat = path.stat()
+    hasher = (lambda p: sha_file_cached(p, stat)) if use_cache else sha_file
     if stat.st_size != source['size'] or stat.st_mtime_ns != source['mtime']:
         # File copy/restore may preserve bytes but change timestamps.
-        if sha_file(path) != source['sha']:
+        if hasher(path) != source['sha']:
             raise AtlasError('Fonte cambiata dopo la preparazione: ' + source['path'] + '. Eseguire prepara.')
-    elif verify and sha_file(path) != source['sha']:
+    elif verify and hasher(path) != source['sha']:
         raise AtlasError('Impronta della fonte cambiata: ' + source['path'] + '. Eseguire prepara --verifica.')
     return source
 
@@ -332,7 +335,7 @@ def passage_heading(record, first=True):
     return heading + '\n\n'
 
 
-def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=False, neighbors=0, section=False, role=None):
+def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=False, neighbors=0, section=False, role=None, metrics_out=None):
     if budget < 600 or budget > 1000000:
         raise AtlasError('Budget lettura ammesso: 600–1000000 caratteri.')
     if not selectors or len(selectors) > 64:
@@ -343,6 +346,7 @@ def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=F
     if not 0 <= neighbors <= 3:
         raise AtlasError('--vicini ammesso: 0–3.')
     output, records = '', []
+    fonti_read, refs_read, prose_refs, hit_count = [], [], [], 0
     with connect(index) as db:
         seen_sources = {}
         for i, selector in enumerate(dict.fromkeys(selectors)):
@@ -357,21 +361,31 @@ def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=F
             if source['status'] == 'tabular':
                 from . import tables
                 room = max(600, budget - len(output))
+                fonti_read.append(source['path'])
                 if as_json:
-                    records.extend(tables.preview_source(index, source['path'], room, as_json=True, allowed_paths=role))
+                    tab_recs = tables.preview_source(index, source['path'], room, as_json=True, allowed_paths=role)
+                    records.extend(tab_recs)
+                    refs_read.extend(r.get('ref', '') for r in tab_recs if r.get('ref'))
+                    hit_count += len(tab_recs)
                 else:
                     output += tables.preview_source(index, source['path'], room, as_json=False, allowed_paths=role)
+                    refs_read.append(reference(db, node['id']))
+                    hit_count += 1
                 continue
             if source['status'] == 'skipped_twin':
                 aliases = json.loads(meta(db, 'twin_aliases', '{}'))
                 active_twin = aliases.get(source['path'], '')
                 if role is not None and active_twin and not role.allows_path(active_twin):
                     active_twin = ''
-                msg = (f'## {reference(db, node["id"])} · {source["path"]}\n'
+                ref_id = reference(db, node['id'])
+                fonti_read.append(source['path'])
+                refs_read.append(ref_id)
+                hit_count += 1
+                msg = (f'## {ref_id} · {source["path"]}\n'
                        f'Skipped cross-format twin (prefer_text_twins=true); active text source: {active_twin or "see status"}.\n'
                        + (f'Read the active twin: read "{active_twin}"\n' if active_twin else ''))
                 if as_json:
-                    records.append({'ref': reference(db, node['id']), 'fonte': source['path'], 'sha256': source['sha'],
+                    records.append({'ref': ref_id, 'fonte': source['path'], 'sha256': source['sha'],
                                     'status': 'skipped_twin', 'active_twin': active_twin,
                                     'avvertenze': json.loads(source['warnings']), 'testo': ''})
                 else:
@@ -410,16 +424,44 @@ def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=F
                 output += notice[:max(0, budget - len(output))]
                 break
             end = min(node['end'], start + room * 4)
-            data = read_bytes(db, index, source, start, end) if start < end else b''
+            offset_warning = None
+            if start < end:
+                if offset > 0:
+                    raw_with_prev = read_bytes(db, index, source, start - 1, end)
+                    prev_byte, data = raw_with_prev[:1], raw_with_prev[1:]
+                    if prev_byte != b'\n':
+                        offset_warning = (
+                            f'--offset {offset} is a UTF-8 byte offset and landed mid-line '
+                            '(copy continua_offset from a previous read; for line numbers use path:LINE).'
+                        )
+                else:
+                    data = read_bytes(db, index, source, start, end)
+            else:
+                data = b''
+            warn_line = f'Note: {offset_warning}\n' if offset_warning else ''
+            eff_room = max(1, room - len(warn_line)) if warn_line else room
             try:
-                text = codecs.getincrementaldecoder('utf-8')().decode(data, final=end == node['end'])[:room]
+                decoded = codecs.getincrementaldecoder('utf-8')().decode(data, final=end == node['end'])
             except UnicodeDecodeError:
                 raise AtlasError('Offset non allineato a un carattere UTF-8. Usare il cursore restituito dal lettore.')
+            if len(decoded) > eff_room:
+                text = decoded[:eff_room]
+                nl = text.rfind('\n', len(text) * 3 // 4)
+                if nl >= 0:
+                    text = text[:nl + 1]
+            else:
+                text = decoded
             consumed = len(text.encode('utf-8'))
             continuation = start + consumed - node['start'] if start + consumed < node['end'] else None
-            output += heading + text + '\n'
+            output += heading + warn_line + text + '\n'
             record.update(inizio_byte=start, fine_byte=start + consumed, testo=text, continua_offset=continuation)
+            if offset_warning:
+                record['offset_warning'] = offset_warning
             records.append(record)
+            fonti_read.append(source['path'])
+            refs_read.append(record['ref'])
+            prose_refs.append(record['ref'])
+            hit_count += 1
             if continuation is not None:
                 output += f'\nContinua: leggi {reference(db, node["id"])} --offset {continuation} --max-chars {budget}' + (f' --vicini {neighbors}' if neighbors else '') + '\n'
                 if i + 1 < len(selectors):
@@ -430,11 +472,22 @@ def read(index: Path, selectors, budget=12000, offset=0, verify=False, as_json=F
                                       (node['sid'], node['start'], node['end'])).fetchall()
                 if adjacent:
                     output += '\nContesto adiacente: ' + ', '.join(reference(db, r[0]) for r in adjacent) + ' (oppure --vicini 1).\n'
+    if metrics_out is not None:
+        metrics_out.update({
+            'hit_count': hit_count,
+            'refs_read': refs_read,
+            'prose_refs': prose_refs,
+            'fonti': list(dict.fromkeys(fonti_read)),
+        })
     return records if as_json else output
 
 
+def _has_source_col(db, col: str) -> bool:
+    return any(r[1] == col for r in db.execute('PRAGMA table_info(sources)'))
+
+
 def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=False,
-         all_matches=False, offset=0, edition=None, role=None):
+         all_matches=False, offset=0, edition=None, role=None, metrics_out=None):
     if budget is None:
         budget = min(100000, max(3200, limit * 520))
     if not 600 <= budget <= 100000 or not 1 <= limit <= 50:
@@ -455,6 +508,8 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
             vis_sids = sorted(role.visible_sids(db))
             if not vis_sids:
                 empty_msg = f'# Ricerca: {clean(query, 100)}\nNessuna corrispondenza lessicale (no lexical match).\n'
+                if metrics_out is not None:
+                    metrics_out.update({'hit_count': 0, 'conjunctive_hits': 0, 'outside_filter': None, 'refs_read': [], 'fonti': []})
                 return ({'risultati': [], 'modalita': 'tutti i termini', 'termini': tokens, 'totale_passaggi': 0 if all_matches else None,
                          'continua_offset': None, 'edizione': current_edition, 'outside_filter': None} if as_json else empty_msg)
             vis_extra = f' AND n.sid IN ({",".join("?" for _ in vis_sids)})'
@@ -468,7 +523,20 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
             scope_params = [node['id']]
         extra = scope_extra + vis_extra
         params = scope_params + vis_params
-        rows, row_exprs = [], {}
+        has_snap_col = False
+        scope_in_snapshot = False
+        if not all_matches and meta(db, 'has_snapshots') == '1':
+            has_snap_col = _has_source_col(db, 'is_snapshot')
+            if has_snap_col:
+                if node['sid'] is not None:
+                    s_flag = db.execute('SELECT is_snapshot FROM sources WHERE id=?', (node['sid'],)).fetchone()
+                    scope_in_snapshot = bool(s_flag and s_flag[0])
+                elif scope not in {'.', 'root', ''}:
+                    d_row = db.execute('SELECT path FROM dirs WHERE node=?', (node['id'],)).fetchone()
+                    if d_row and d_row['path'] != '.':
+                        scope_in_snapshot = in_snapshot_folder(d_row['path'] + '/_', snapshot_folders(db))
+        two_phase = has_snap_col and not scope_in_snapshot
+        rows, row_exprs, row_is_snap = [], {}, {}
         mode = 'tutti i termini'
         total = None
         # Select the top window inside FTS first, then join only those rows to the wide metadata.
@@ -497,36 +565,113 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                                   'termini principali e varianti; corrispondenze parziali da verificare'))
             tiers.append((' OR ', variants, 'NESSUN passaggio contiene tutti i termini; candidati PARZIALI, da verificare'))
         conjunctive_in_scope = 0
-        for operator, parts, tier_mode in tiers:
-            if operator == ' OR ' and rows:
-                break
-            expression = parts[0] if operator == ' ANCHOR ' else operator.join(parts)
-            if all_matches:
-                total = db.execute('SELECT count(*) FROM search' + joined + ' WHERE search MATCH ?' + extra,
-                                   [expression, *params]).fetchone()[0]
-            top = (f'SELECT search.rowid id,{score} score FROM search{joined} WHERE search MATCH ?' + extra
-                   + order + ' LIMIT ? OFFSET ?')
-            found = db.execute('SELECT n.*,s.path,top.score FROM (' + top + ') top '
-                               'JOIN nodes n ON n.id=top.id JOIN sources s ON s.id=n.sid '
-                               + ('ORDER BY n.id' if all_matches else 'ORDER BY top.score,n.id'),
-                               [expression, *params, limit if all_matches else max(64, limit * 10), offset]).fetchall()
-            if found:
-                if operator == ' AND ':
-                    conjunctive_in_scope += len(found)
-                if not rows:
-                    rows = list(found)
-                    row_exprs = {r['id']: expression for r in rows}
-                    mode = tier_mode
-                else:
-                    seen_ids = {r['id'] for r in rows}
-                    added = [r for r in found if r['id'] not in seen_ids]
-                    if added:
-                        rows.extend(added)
-                        row_exprs.update({r['id']: expression for r in added})
-                        if mode == 'tutti i termini':
-                            mode = 'tutti i termini (più varianti o corrispondenze parziali)'
-                if all_matches or len({(r['sid'], r['crumbs']) for r in rows}) >= limit:
+        live_conj = 0
+        snap_conj = 0
+        fetch_k = limit if all_matches else max(64, limit * 10)
+
+        def _query_tier(expression, snap_flag=None):
+            if snap_flag is None:
+                top = (f'SELECT search.rowid id,{score} score FROM search{joined} WHERE search MATCH ?' + extra
+                       + order + ' LIMIT ? OFFSET ?')
+                return db.execute(
+                    'SELECT n.*,s.path,top.score FROM (' + top + ') top '
+                    'JOIN nodes n ON n.id=top.id JOIN sources s ON s.id=n.sid '
+                    + ('ORDER BY n.id' if all_matches else 'ORDER BY top.score,n.id'),
+                    [expression, *params, fetch_k, offset],
+                ).fetchall()
+            # Two-phase filter (R1): filter by s.is_snapshot=? via PK lookups, NEVER ORDER BY s.is_snapshot in FTS5.
+            phase_join = ' JOIN nodes n ON n.id=search.rowid JOIN sources s ON s.id=n.sid'
+            top = (f'SELECT search.rowid id,{score} score FROM search{phase_join} WHERE search MATCH ?'
+                   + extra + ' AND s.is_snapshot=?' + order + ' LIMIT ?')
+            return db.execute(
+                'SELECT n.*,s.path,top.score FROM (' + top + ') top '
+                'JOIN nodes n ON n.id=top.id JOIN sources s ON s.id=n.sid '
+                'ORDER BY top.score,n.id',
+                [expression, *params, snap_flag, fetch_k],
+            ).fetchall()
+
+        if not two_phase:
+            for operator, parts, tier_mode in tiers:
+                if operator == ' OR ' and rows:
                     break
+                expression = parts[0] if operator == ' ANCHOR ' else operator.join(parts)
+                if all_matches:
+                    total = db.execute('SELECT count(*) FROM search' + joined + ' WHERE search MATCH ?' + extra,
+                                       [expression, *params]).fetchone()[0]
+                found = _query_tier(expression, None)
+                if found:
+                    if operator == ' AND ':
+                        conjunctive_in_scope += len(found)
+                    if not rows:
+                        rows = list(found)
+                        row_exprs = {r['id']: expression for r in rows}
+                        mode = tier_mode
+                    else:
+                        seen_ids = {r['id'] for r in rows}
+                        added = [r for r in found if r['id'] not in seen_ids]
+                        if added:
+                            rows.extend(added)
+                            row_exprs.update({r['id']: expression for r in added})
+                            if mode == 'tutti i termini':
+                                mode = 'tutti i termini (più varianti o corrispondenze parziali)'
+                    if all_matches or len({(r['sid'], r['crumbs']) for r in rows}) >= limit:
+                        break
+        else:
+            def _run_tiers(tier_list, snap_flag):
+                out_rows, out_exprs, out_mode, out_conj = [], {}, 'tutti i termini', 0
+                for operator, parts, tier_mode in tier_list:
+                    expression = parts[0] if operator == ' ANCHOR ' else operator.join(parts)
+                    found = _query_tier(expression, snap_flag)
+                    if found:
+                        if operator == ' AND ':
+                            out_conj += len(found)
+                        if not out_rows:
+                            out_rows = list(found)
+                            out_exprs = {r['id']: expression for r in out_rows}
+                            out_mode = tier_mode
+                        else:
+                            seen_ids = {r['id'] for r in out_rows}
+                            added = [r for r in found if r['id'] not in seen_ids]
+                            if added:
+                                out_rows.extend(added)
+                                out_exprs.update({r['id']: expression for r in added})
+                                if out_mode == 'tutti i termini':
+                                    out_mode = 'tutti i termini (più varianti o corrispondenze parziali)'
+                        if len({(r['sid'], r['crumbs']) for r in out_rows}) >= limit:
+                            break
+                return out_rows, out_exprs, out_mode, out_conj
+
+            non_or_tiers = [t for t in tiers if t[0] != ' OR ']
+            or_tiers = [t for t in tiers if t[0] == ' OR ']
+            live_rows, live_exprs, live_mode, live_conj = _run_tiers(non_or_tiers, 0)
+            live_headings = len({(r['sid'], r['crumbs']) for r in live_rows})
+            snap_rows, snap_exprs, snap_mode, snap_conj = [], {}, 'tutti i termini', 0
+            if live_headings < limit or live_conj == 0:
+                snap_rows, snap_exprs, snap_mode, snap_conj = _run_tiers(non_or_tiers, 1)
+            if not live_rows and not snap_rows and or_tiers:
+                live_rows, live_exprs, live_mode, _ = _run_tiers(or_tiers, 0)
+                live_headings = len({(r['sid'], r['crumbs']) for r in live_rows})
+                if live_headings < limit:
+                    snap_rows, snap_exprs, snap_mode, _ = _run_tiers(or_tiers, 1)
+            conjunctive_in_scope = live_conj + snap_conj
+            for r in live_rows:
+                row_is_snap[r['id']] = 0
+            for r in snap_rows:
+                row_is_snap[r['id']] = 1
+            if live_conj == 0 and snap_conj > 0:
+                rows = snap_rows + live_rows
+                row_exprs = snap_exprs | live_exprs
+                mode = snap_mode
+                if live_rows and mode == 'tutti i termini':
+                    mode = 'tutti i termini (più varianti o corrispondenze parziali)'
+            elif live_rows:
+                rows = live_rows + snap_rows
+                row_exprs = live_exprs | snap_exprs
+                mode = live_mode
+            else:
+                rows = snap_rows
+                row_exprs = snap_exprs
+                mode = snap_mode
         direct_conj_ids = {r['id'] for r in rows} if conjunctive_in_scope > 0 else set()
         matched_bridges = []
         row_via = {}
@@ -539,6 +684,17 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                     limit_per_bridge=max(4, limit),
                 )
                 if b_hits:
+                    if two_phase:
+                        b_sids = sorted({br_row['sid'] for br_row, _ in b_hits})
+                        if b_sids:
+                            sid_snap = {
+                                r[0]: r[1] for r in db.execute(
+                                    f'SELECT id, is_snapshot FROM sources WHERE id IN ({",".join("?" for _ in b_sids)})',
+                                    b_sids,
+                                )
+                            }
+                            for br_row, _ in b_hits:
+                                row_is_snap[br_row['id']] = sid_snap.get(br_row['sid'], 0)
                     if direct_conj_ids:
                         # Exact/prefix conjunctive matches strictly first; bridge candidates append without starving them.
                         seen_ids = {r['id'] for r in rows}
@@ -567,6 +723,7 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
         outside_filter = None
         if scope_extra and conjunctive_in_scope == 0:
             vis_j = ' JOIN nodes n ON n.id=search.rowid' if vis_extra else ''
+            loc_order = 's.is_snapshot ASC, n DESC, s.path' if has_snap_col else 'n DESC, s.path'
             for check_parts, check_mode in ((quoted, 'conjunctive'), (variants, 'prefix_conjunctive')):
                 if check_mode == 'prefix_conjunctive' and variants == quoted:
                     continue
@@ -576,7 +733,7 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                     locs = db.execute(
                         f'SELECT s.path, count(*) n FROM (SELECT search.rowid FROM search{vis_j} WHERE search MATCH ?{vis_extra} LIMIT 500) top '
                         'JOIN nodes n ON n.id=top.rowid JOIN sources s ON s.id=n.sid '
-                        'GROUP BY s.path ORDER BY n DESC, s.path LIMIT 6',
+                        f'GROUP BY s.path ORDER BY {loc_order} LIMIT 6',
                         [check_expr, *vis_params],
                     ).fetchall()
                     outside_filter = {
@@ -601,11 +758,13 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                         row_via[row['id']] = row_via[orig_id]
                     if orig_id in direct_conj_ids:
                         direct_conj_ids.add(row['id'])
+                    if orig_id in row_is_snap and row['id'] not in row_is_snap:
+                        row_is_snap[row['id']] = row_is_snap[orig_id]
                     promoted.append(row)
                     seen_ids.add(row['id'])
             rows = promoted
         # First diversify by top-level branch, source and section heading, then fill from remaining distinct headings.
-        # Direct conjunctive matches always keep priority before bridge-expanded rows.
+        # Direct conjunctive matches always keep priority before bridge-expanded rows; live sources before snapshots.
         def _diversify(subset):
             counts, branch_counts, seen_headings, picked_s, secondary_s, repeated_s = {}, {}, set(), [], [], []
             for row in subset:
@@ -623,14 +782,24 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                     repeated_s.append(row)
             return picked_s + secondary_s + repeated_s
 
+        def _diversify_live_first(subset, prefer_snap_conj=False):
+            if not two_phase:
+                return _diversify(subset)
+            live_sub = [r for r in subset if not row_is_snap.get(r['id'], 0)]
+            snap_sub = [r for r in subset if row_is_snap.get(r['id'], 0)]
+            if prefer_snap_conj:
+                return _diversify(snap_sub) + _diversify(live_sub)
+            return _diversify(live_sub) + _diversify(snap_sub)
+
+        prefer_snap = bool(two_phase and live_conj == 0 and snap_conj > 0)
         if all_matches:
             picked = rows
         elif direct_conj_ids and row_via:
             direct_rows = [r for r in rows if r['id'] not in row_via]
             bridge_rows = [r for r in rows if r['id'] in row_via]
-            picked = (_diversify(direct_rows) + _diversify(bridge_rows))[:limit]
+            picked = (_diversify_live_first(direct_rows, prefer_snap) + _diversify_live_first(bridge_rows, False))[:limit]
         else:
-            picked = _diversify(rows)[:limit]
+            picked = _diversify_live_first(rows, prefer_snap)[:limit]
         header = '# Ricerca: ' + clean(query, 100) + '\n'
         header += (f'{total} passaggi con tutti i termini; elenco paginato, non conteggio delle occorrenze né completezza semantica.\n' if all_matches
                    else mode + '; risultati selezionati, non elenco completo.\n')
@@ -683,6 +852,14 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
              'target_kind': b['target_kind'], 'target_spec': b['target_spec']}
             for b in matched_bridges
         ]
+        if metrics_out is not None:
+            metrics_out.update({
+                'hit_count': len(records),
+                'conjunctive_hits': conjunctive_in_scope,
+                'outside_filter': outside_filter,
+                'refs_read': [r['ref'] for r in records],
+                'fonti': [r['fonte'] for r in records],
+            })
         return {'risultati': records, 'modalita': mode, 'termini': tokens, 'totale_passaggi': total,
                 'continua_offset': cursor, 'edizione': current_edition,
                 'outside_filter': outside_filter, 'conjunctive_hits': conjunctive_in_scope,

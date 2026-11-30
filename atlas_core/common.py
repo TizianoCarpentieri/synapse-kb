@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import unicodedata
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 
 from . import __version__ as VERSION
@@ -52,6 +53,35 @@ def sha_file(path: Path) -> str:
         for block in iter(lambda: f.read(1024 * 1024), b''):
             h.update(block)
     return h.hexdigest()
+
+
+_SHA_CACHE_MAX = 4096
+_SHA_CACHE: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+_SHA_CACHE_LOCK = threading.Lock()
+
+
+def sha_file_cached(path: Path, stat=None) -> str:
+    """In-process LRU SHA-256 cache keyed by (resolved path, size, mtime_ns)."""
+    st = stat if stat is not None else path.stat()
+    key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    with _SHA_CACHE_LOCK:
+        hit = _SHA_CACHE.get(key)
+        if hit is not None:
+            _SHA_CACHE.move_to_end(key)
+            return hit
+    digest_hex = sha_file(path)
+    with _SHA_CACHE_LOCK:
+        _SHA_CACHE[key] = digest_hex
+        _SHA_CACHE.move_to_end(key)
+        while len(_SHA_CACHE) > _SHA_CACHE_MAX:
+            _SHA_CACHE.popitem(last=False)
+    return digest_hex
+
+
+def clear_sha_cache() -> None:
+    """Clear the in-process SHA-256 LRU cache."""
+    with _SHA_CACHE_LOCK:
+        _SHA_CACHE.clear()
 
 
 def digest(raw: bytes) -> str:
