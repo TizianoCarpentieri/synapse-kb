@@ -95,7 +95,26 @@ def write_launcher(work: Path, launch: Path | None = None):
         'named = any(a.split("=")[0] in ("--workspace", "--indice", "--index") for a in sys.argv[1:])\n'
         'if len(sys.argv) > 1 and not named and sys.argv[1] not in ("init", "inizia", "build", "prepara", "--version", "-h", "--help"):\n'
         '    sys.argv += ["--workspace", os.path.dirname(os.path.abspath(__file__))]\n'
-        'sys.path.insert(0, ' + repr(str(import_path)) + ')\nrunpy.run_path(' + repr(str(launch)) + ", run_name='__main__')\n",
+        '_env = os.environ.get("SYNAPSE_KB_DIR", "").strip()\n'
+        '_launch = ' + repr(str(launch)) + '\n'
+        '_import = ' + repr(str(import_path)) + '\n'
+        'if _env:\n'
+        '    _cand = os.path.abspath(os.path.expanduser(_env))\n'
+        '    if os.path.isdir(_cand):\n'
+        '        for _name in ("atlas.py", "atlas.pyz"):\n'
+        '            _p = os.path.join(_cand, _name)\n'
+        '            if os.path.isfile(_p):\n'
+        '                _launch = _p\n'
+        '                _import = _p if _name.endswith(".pyz") else _cand\n'
+        '                break\n'
+        '    elif os.path.isfile(_cand):\n'
+        '        _launch = _cand\n'
+        '        _import = _cand if _cand.endswith(".pyz") else os.path.dirname(_cand)\n'
+        'if not os.path.isfile(_launch):\n'
+        '    sys.stderr.write("Synapse KB engine not found at " + _launch + ". Set SYNAPSE_KB_DIR to your synapse-kb folder or atlas.pyz.\\n")\n'
+        '    raise SystemExit(2)\n'
+        'sys.path.insert(0, _import)\n'
+        'runpy.run_path(_launch, run_name=\'__main__\')\n',
         encoding='utf-8',
     )
     return target

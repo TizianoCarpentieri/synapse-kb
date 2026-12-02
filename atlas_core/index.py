@@ -122,6 +122,54 @@ def meta(db, key, default=None):
     return row[0] if row else default
 
 
+def compact_sqlite(db: sqlite3.Connection, *, fts_tables: tuple[str, ...] = (),
+                   did_delete: bool = False, force: bool = False) -> dict:
+    """Reclaim FTS5 tombstones and SQLite freelist pages when dead space is significant.
+
+    Best-effort after commit: never fails an already-committed build if a concurrent
+    reader holds a lock or disk space is tight.
+    """
+    result = {'optimized': False, 'vacuumed': False, 'dead_bytes_before': 0}
+
+    def _freelist_stats():
+        ps = db.execute('PRAGMA page_size').fetchone()[0]
+        pc = db.execute('PRAGMA page_count').fetchone()[0]
+        fl = db.execute('PRAGMA freelist_count').fetchone()[0]
+        return ps, pc, fl, fl * ps, (fl / pc) if pc else 0.0
+
+    try:
+        _, _, _, dead_bytes, dead_ratio = _freelist_stats()
+        result['dead_bytes_before'] = dead_bytes
+        pre_bloated = dead_bytes >= 4 * 1024 * 1024 and dead_ratio >= 0.15
+        if fts_tables and (did_delete or force or pre_bloated):
+            existing = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for tbl in fts_tables:
+                if tbl in existing:
+                    try:
+                        db.execute(f'INSERT INTO "{tbl}"("{tbl}") VALUES(\'optimize\')')
+                        result['optimized'] = True
+                    except sqlite3.OperationalError:
+                        pass
+            if result['optimized']:
+                db.commit()
+                _, _, _, dead_bytes, dead_ratio = _freelist_stats()
+                result['dead_bytes_before'] = dead_bytes
+        vacuum_needed = (
+            (dead_bytes >= 4 * 1024 * 1024 and dead_ratio >= 0.15)
+            or ((did_delete or force) and dead_bytes >= 1024 * 1024 and dead_ratio >= 0.20)
+            or (force and dead_bytes >= 512 * 1024 and dead_ratio >= 0.15)
+        )
+        if vacuum_needed:
+            if db.in_transaction:
+                db.commit()
+            db.execute('VACUUM')
+            db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            result['vacuumed'] = True
+    except sqlite3.OperationalError:
+        pass
+    return result
+
+
 def set_meta(db, key, value):
     db.execute('INSERT OR REPLACE INTO meta VALUES(?,?)', (key, str(value)))
 
@@ -841,6 +889,9 @@ def _build(root: Path, output=None, profile=DEFAULT_PROFILE, words=None, fanout=
             'removed_paths': removed_paths[:500],
         })
         db.commit()
+        did_delete = counters['rimossi'] > 0 or counters['aggiornati'] > 0
+        compact_sqlite(db, fts_tables=('search', 'search_sections'), did_delete=did_delete, force=force)
+        tables.compact_tables(output, did_delete=tabular_changed, force=force)
         counts = db.execute('SELECT count(*) n,coalesce(sum(words),0) words FROM sources').fetchone()
         tab_n = db.execute('SELECT count(*) FROM sources WHERE status="tabular"').fetchone()[0]
         twin_n = db.execute('SELECT count(*) FROM sources WHERE status="skipped_twin"').fetchone()[0]

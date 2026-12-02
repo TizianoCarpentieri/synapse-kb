@@ -836,6 +836,15 @@ def remove_source_tables(index: Path, source_path: str):
         return len(rows)
 
 
+def compact_tables(index: Path, *, did_delete: bool = False, force: bool = False) -> dict:
+    """Reclaim SQLite freelist pages in `_atlas/tables.sqlite` when dead space is significant."""
+    if not has_tables(index):
+        return {'optimized': False, 'vacuumed': False, 'dead_bytes_before': 0}
+    from .index import compact_sqlite
+    with connect_tables(index, write=True) as tdb:
+        return compact_sqlite(tdb, fts_tables=(), did_delete=did_delete, force=force)
+
+
 def _table_name_for(tdb, source_path: str, sheet: str = '') -> str:
     p = PurePosixPath(source_path)
     base = _ident(p.stem, 'table')
