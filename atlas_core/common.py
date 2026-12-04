@@ -23,6 +23,20 @@ STOP = set('''a ad al alla alle allo ai agli anche ancora avere avendo che chi c
 GENERIC = set('introduzione conclusione conclusioni sintesi riassunto overview introduction conclusion summary note notes testo text contenuto content indice index untitled'.split())
 # Words that say nothing specific in a document collection (graph anchors, table hints).
 DOMAIN_GENERIC = STOP | GENERIC | set("document documents file files section sections page pages example examples note notes testo documento documenti sezione capitolo pagina pagine righe esempio informazione informazioni generale procedura procedure prerequisite prerequisites exception exceptions condition conditions conditional rule rules workflow workflows standard scope general prerequisito prerequisiti eccezione eccezioni condizione condizioni vincolo vincoli regola regole ambito verso presso tramite entro oltre sopra sotto contro durante mediante circa fino dopo prima davanti dietro attorno intorno lungo secondo attraverso nonostante malgrado oppure ovvero quindi dunque inoltre invece tuttavia percio pertanto comunque cioe ossia".split())
+# Conversational first/second-person fillers stripped ONLY inside `query_words()`
+# (never added to STOP / DOMAIN_GENERIC so graph anchors and keywords remain invariant).
+QUERY_STOP = frozenset(
+    'mia mie miei mio tuo tua tue tuoi suo sua sue suoi nostro nostra nostri nostre vostro vostra vostri vostre '
+    'posso puoi puo possiamo potete possono potrei potrebbe potrebbero '
+    'devo devi deve dobbiamo dovete devono dovrei dovrebbe dovrebbero '
+    'voglio vuoi vuole vogliamo volete vogliono vorrei vorrebbe '
+    'fare faccio fai facciamo fate fanno '
+    'ho hai ha abbiamo avete hanno '
+    'sono sei siamo siete '
+    'sapere so sai sa '
+    'dimmi dirmi grazie prego buongiorno buonasera salve ciao '
+    'mine yours ours theirs want need please tell know thanks hello hi'.split()
+)
 
 
 class AtlasError(Exception):
@@ -137,12 +151,22 @@ def special_identifiers(text):
     return [m.group(0) for m in SPECIAL_IDENTIFIERS.finditer(text) if len(m.group(0)) <= 120]
 
 
+def _fold_stop(word: str) -> str:
+    low = word.casefold()
+    if low.isascii():
+        return low
+    return ''.join(c for c in unicodedata.normalize('NFKD', low) if not unicodedata.combining(c))
+
+
 def query_words(text):
     exact = special_identifiers(text)
     for value in exact:
         text = text.replace(value, ' ')
     original = re.findall(r'[^\W_]+', text, re.UNICODE)
-    natural = [w.casefold() for w in original if w.casefold() not in STOP or (w.isupper() and len(w) > 1)] or words(text)
+    full_stop = STOP | QUERY_STOP
+    natural = [w.casefold() for w in original if _fold_stop(w) not in full_stop or (w.isupper() and len(w) > 1)]
+    if not natural:
+        natural = [w.casefold() for w in original if _fold_stop(w) not in STOP or (w.isupper() and len(w) > 1)] or words(text)
     return list(dict.fromkeys(natural + ['atlasexact' + value.casefold().encode('utf-8').hex() for value in exact]))[:24]
 
 

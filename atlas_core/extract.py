@@ -101,6 +101,17 @@ def python_headings(path: Path, enc: str, warnings: list[str]) -> dict:
     return result
 
 
+_MD_BASE64_DEF_RE = re.compile(
+    r'^ {0,3}\[[^\]]+\]:[ \t]*<?data:image/[^;\s>]+;base64,', re.I
+)
+_MD_BASE64_INLINE_RE = re.compile(
+    r'!\[([^\]]*)\]\([ \t]*<?data:image/[^;\s>)]+;base64,[A-Za-z0-9+/=\s]+>?[ \t]*\)', re.I
+)
+_MD_BASE64_INLINE_OPEN_RE = re.compile(
+    r'!\[([^\]]*)\]\([ \t]*<?data:image/[^;\s>)]+;base64,[A-Za-z0-9+/=\s]*$', re.I
+)
+
+
 def plain(path: Path, warnings: list[str]):
     enc = encoding(path)
     if enc == 'cp1252':
@@ -116,7 +127,29 @@ def plain(path: Path, warnings: list[str]):
     markdown = suffix in {'.md', '.markdown', '.mdx'}
     fence = None
     line_no = 1
+    skip_base64_line = False
+    skip_inline_base64 = False
+    omitted_base64 = 0
     for text, beginning in lines(path, enc):
+        if markdown and skip_base64_line:
+            if text.endswith('\n'):
+                skip_base64_line = False
+                yield Piece('\n', 0, '', 'originale')
+                line_no += 1
+            continue
+        if markdown and skip_inline_base64:
+            close = text.find(')')
+            nl = text.find('\n')
+            if close != -1 and (nl == -1 or close < nl):
+                skip_inline_base64 = False
+                text = text[close + 1:]
+                if not text:
+                    continue
+            elif nl != -1:
+                skip_inline_base64 = False
+                text = text[nl:]
+            else:
+                continue
         level, title, origin = 0, '', 'originale'
         if beginning:
             if line_no in py:
@@ -132,11 +165,38 @@ def plain(path: Path, warnings: list[str]):
                     elif char == fence[0] and len(mark[1]) >= fence[1]:
                         fence = None
                 elif fence is None:
+                    if _MD_BASE64_DEF_RE.match(text):
+                        omitted_base64 += 1
+                        if text.endswith('\n'):
+                            yield Piece('\n', 0, '', 'originale')
+                            line_no += 1
+                        else:
+                            skip_base64_line = True
+                        continue
                     h = re.match(r'^ {0,3}(#{1,6})[ \t]+(.+?)\s*#*\s*$', text)
                     if h and len(text) < 500:
                         level, title = len(h[1]), h[2]
+        if markdown and fence is None and 'data:image/' in text.lower():
+            def _sub_inline(m):
+                nonlocal omitted_base64
+                omitted_base64 += 1
+                alt = m.group(1).strip()
+                return f'![{alt}]' if alt else ''
+            text = _MD_BASE64_INLINE_RE.sub(_sub_inline, text)
+            if 'data:image/' in text.lower():
+                m_open = _MD_BASE64_INLINE_OPEN_RE.search(text)
+                if m_open:
+                    omitted_base64 += 1
+                    alt = m_open.group(1).strip()
+                    prefix = text[:m_open.start()] + (f'![{alt}]' if alt else '')
+                    skip_inline_base64 = not text.endswith('\n')
+                    text = prefix + ('\n' if text.endswith('\n') else '')
+                    if not text:
+                        continue
         yield Piece(text, level, title, origin)
         line_no += text.count('\n')
+    if omitted_base64:
+        warnings.append(f'Markdown: {omitted_base64} immagini base64 incorporate escluse dal testo.')
 
 
 def archive(path: Path):

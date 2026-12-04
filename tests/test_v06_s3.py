@@ -628,5 +628,124 @@ class S3AlertsGuidanceAndToolsetTests(unittest.TestCase):
             self.assertIn('search', full_names)
 
 
+class S3ConversationalQueryAndMultiAnchorTests(unittest.TestCase):
+    """Field-hardened lexical recall: QUERY_STOP isolation and multi-anchor unbiased BM25."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='synapse_s3_anchor_')
+        self.root = Path(self.tmp.name)
+        self.src = self.root / 'docs'
+        self.ws = self.root / 'ws'
+        self.idx = self.ws / '_atlas'
+
+        put(
+            self.src / 'public' / 'tariffs.md',
+            '# Tariffs\n\n'
+            '## Zone Nord Standard Plan\n\n'
+            'Calls to Nordland with Planet Base cost 17 cents per minute with 19 cents connection fee.\n\n'
+            '## Card Topup Channels\n\n'
+            'Topup options for prepaid card accounts include mobile app, bank transfer, and retail kiosks.\n',
+        )
+        # Spurious low-DF hits for an off-vocabulary verb ("pay" -> "paygate") and filler ("fare").
+        put(
+            self.src / 'public' / 'billing.md',
+            '# Billing\n\n'
+            '## Paygate Invoice Notice\n\n'
+            'Invoices issued by Planet billing can be settled through the Paygate portal.\n\n'
+            '## Device Lost FAQ\n\n'
+            'Cosa devo fare se ho smarrito il voucher Planet della scheda?\n',
+        )
+        put(
+            self.src / 'public' / 'diagnostics.md',
+            '# Diagnostics\n\n'
+            '## Error Code E402\n\n'
+            'Error E402 indicates a loose optical connector on the Planet gateway unit.\n',
+        )
+        put(
+            self.src / 'Backup' / 'old_tariffs.md',
+            '# Archived Tariffs\n\n'
+            '## Zone Nord Standard Plan\n\n'
+            'Calls to Nordland with Planet Base cost 99 cents per minute (superseded archive).\n',
+        )
+        put(
+            self.src / 'internal' / 'secret_tariffs.md',
+            '# Internal Tariffs\n\n'
+            '## Zone Nord Internal Override\n\n'
+            'Nordland Planet Base internal cost margin 3 cents per minute.\n',
+        )
+        workspace.init_workspace(self.ws, source=self.src)
+        cli.update(self.src, self.idx)
+        roles.init_role(
+            self.idx, 'customer', preset='external',
+            exclude=['internal/**'], author='Alice',
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_query_stop_strips_conversational_fillers_without_mutating_domain_generic(self):
+        from atlas_core import common
+        # `QUERY_STOP` must stay decoupled from `STOP` / `DOMAIN_GENERIC` so graph anchors stay invariant.
+        self.assertIn('fare', common.QUERY_STOP)
+        self.assertIn('posso', common.QUERY_STOP)
+        self.assertIn('mia', common.QUERY_STOP)
+        self.assertNotIn('fare', common.DOMAIN_GENERIC)
+        self.assertNotIn('posso', common.DOMAIN_GENERIC)
+        self.assertNotIn('mia', common.DOMAIN_GENERIC)
+
+        # Conversational Italian fillers (including accented "può") are stripped from natural queries.
+        self.assertEqual(
+            common.query_words('Dove posso fare una ricarica per la mia card?'),
+            ['ricarica', 'card'],
+        )
+        self.assertEqual(common.query_words('Come può sapere lo stato della card?'), ['stato', 'card'])
+        # Fallback when a query holds ONLY conversational filler words still produces tokens.
+        self.assertTrue(common.query_words('posso fare'))
+
+    def test_multi_anchor_unbiased_bm25_blocks_single_outlier_hijack_and_keeps_rare_codes(self):
+        # 1. Off-vocabulary word "pay" matches ONLY "Paygate" (DF=1) in billing.md, while the
+        #    remaining 4 terms ("Nordland", "Planet", "Base", "minute") all match public/tariffs.md.
+        #    Multi-anchor unbiased BM25 MUST rank live tariffs.md #1 ahead of Paygate and Backup/,
+        #    and MUST respect role visibility (never leaking internal/secret_tariffs.md).
+        cust = roles.load_role(self.idx, 'customer')
+        res = view.find(
+            self.idx,
+            'Nordland Planet Base: how much do I pay per minute?',
+            limit=4,
+            as_json=True,
+            role=cust,
+        )
+        paths = [r['fonte'] for r in res['risultati']]
+        self.assertTrue(paths)
+        self.assertEqual(paths[0], 'public/tariffs.md', paths)
+        self.assertFalse(any(p.startswith('internal/') for p in paths), paths)
+        # Live tariffs.md strictly precedes Backup/old_tariffs.md (R1 preserved inside multi-anchor!).
+        if 'Backup/old_tariffs.md' in paths:
+            self.assertLess(paths.index('public/tariffs.md'), paths.index('Backup/old_tariffs.md'))
+
+        # 2. Conversational fillers stripped -> direct conjunctive match on public/tariffs.md,
+        #    not hijacked by "fare" in public/billing.md!
+        res_it = view.find(
+            self.idx,
+            'Dove posso fare una topup per la mia prepaid card?',
+            limit=3,
+            as_json=True,
+            role=cust,
+        )
+        self.assertEqual(res_it['risultati'][0]['fonte'], 'public/tariffs.md')
+        self.assertGreaterEqual(res_it['conjunctive_hits'], 1)
+
+        # 3. Genuine rare domain code (E402) STILL wins #1 under unbiased BM25 even when paired
+        #    with an off-vocabulary word ("blinking").
+        res_code = view.find(
+            self.idx,
+            'Planet gateway blinking error E402',
+            limit=3,
+            as_json=True,
+            role=cust,
+        )
+        self.assertEqual(res_code['risultati'][0]['fonte'], 'public/diagnostics.md')
+
+
 if __name__ == '__main__':
     unittest.main()

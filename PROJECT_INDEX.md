@@ -32,7 +32,7 @@ Quick map of the `synapse-kb` repository (`v0.5.0` + post-release A/B optimizati
 | --- | --- |
 | [atlas.py](atlas.py) · [pack.py](pack.py) | CLI entry point and portable zipapp builder (`dist/atlas.pyz`). |
 | [atlas_core/](atlas_core/) | Core Python engine: `index.py`, `extract.py`, `tables.py`, `graph.py`, `view.py`, `consult.py`, `overview.py`, `memory.py`, `readings.py`, `roles.py`, `bridges.py`, `calibrate.py`, `evals.py`, `telemetry.py`, `guides.py`, `visuals.py`, `workspace.py`, `client.py`, `mcp_server.py`, `cli.py`. |
-| [tests/](tests/) | Deterministic synthetic unit/integration test suite (currently 298 tests). |
+| [tests/](tests/) | Deterministic synthetic unit/integration test suite (currently 300 tests). |
 | [scripts/](scripts/) | Verification and benchmark runners: `audit_public.py`, `evaluate_demo.py`, `benchmark.py`, `benchmark_rag.py`. |
 | [examples/](examples/) · [schemas/](schemas/) | Sample lenses, portable pre-production and calibration skills (`examples/skills/synapse-architect/SKILL.md`, `examples/skills/synapse-calibrate/SKILL.md`), and JSON schemas. |
 

@@ -670,10 +670,21 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                 present = [item for item in counts_by_term if item[0] > 0]
                 if len(present) >= 2:
                     present.sort()
-                    rarest = present[0][3]
-                    others = [item[3] for item in present[1:]]
-                    tiers.append((' ANCHOR ', [f'{rarest} AND ({" OR ".join(others)})'],
-                                  'termini principali e varianti; corrispondenze parziali da verificare'))
+                    # Resilient multi-anchor: requiring only the single rarest term lets an off-vocabulary
+                    # word with 1-4 accidental hits hijack a multi-term query; unioning up to 3 rarest anchors
+                    # and rescoring with unbiased single-occurrence BM25 ranks multi-term matches first.
+                    anchor_exprs = []
+                    for a_idx in range(min(3, len(present) - 1)):
+                        if a_idx > 0 and present[a_idx][0] >= 500:
+                            break
+                        anc = present[a_idx][3]
+                        rest = [item[3] for item in present[a_idx + 1:]]
+                        if rest:
+                            anchor_exprs.append(f'{anc} AND ({" OR ".join(rest)})')
+                    if anchor_exprs:
+                        or_expr = ' OR '.join(item[3] for item in present)
+                        tiers.append((' ANCHOR ', (anchor_exprs, or_expr),
+                                      'termini principali e varianti; corrispondenze parziali da verificare'))
             tiers.append((' OR ', variants, 'NESSUN passaggio contiene tutti i termini; candidati PARZIALI, da verificare'))
         conjunctive_in_scope = 0
         live_conj = 0
@@ -729,17 +740,48 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                 return []
             return _resolve_section_windows(db, index, win_rows, tokens, is_prefix=is_prefix)
 
+        def _query_anchor_tier(anchor_exprs, or_expr, snap_flag=None):
+            if len(anchor_exprs) == 1:
+                return _query_tier(anchor_exprs[0], snap_flag)
+            cand_ids = set()
+            for expr in anchor_exprs:
+                if snap_flag is None:
+                    sql = (f'SELECT search.rowid FROM search{joined} WHERE search MATCH ?' + extra
+                           + ' ORDER BY bm25(search,3.0,1.0),search.rowid LIMIT ?')
+                    qparams = [expr, *params, fetch_k]
+                else:
+                    phase_join = ' JOIN nodes n ON n.id=search.rowid JOIN sources s ON s.id=n.sid'
+                    sql = (f'SELECT search.rowid FROM search{phase_join} WHERE search MATCH ?' + extra
+                           + ' AND s.is_snapshot=? ORDER BY bm25(search,3.0,1.0),search.rowid LIMIT ?')
+                    qparams = [expr, *params, snap_flag, fetch_k]
+                cand_ids.update(r[0] for r in db.execute(sql, qparams))
+            if not cand_ids:
+                return []
+            ordered_ids = sorted(cand_ids)
+            slots = ','.join('?' for _ in ordered_ids)
+            top = (f'SELECT search.rowid id,{score} score FROM search '
+                   f'WHERE search MATCH ? AND search.rowid IN ({slots})' + order + ' LIMIT ?')
+            return db.execute(
+                'SELECT n.*,s.path,top.score FROM (' + top + ') top '
+                'JOIN nodes n ON n.id=top.id JOIN sources s ON s.id=n.sid '
+                'ORDER BY top.score,n.id',
+                [or_expr, *ordered_ids, fetch_k],
+            ).fetchall()
+
         if not two_phase:
             for operator, parts, tier_mode in tiers:
                 if operator == ' OR ' and rows:
                     break
                 is_sec = operator in (' SEC_AND ', ' SEC_AND_PREFIX ')
-                expression = (' AND '.join(parts) if is_sec else (parts[0] if operator == ' ANCHOR ' else operator.join(parts)))
+                is_anc = operator == ' ANCHOR '
+                expression = (parts[1] if is_anc else (' AND '.join(parts) if is_sec else operator.join(parts)))
                 if all_matches:
                     total = db.execute('SELECT count(*) FROM search' + joined + ' WHERE search MATCH ?' + extra,
                                        [expression, *params]).fetchone()[0]
                 if is_sec:
                     found = _query_section_tier(expression, is_prefix=(operator == ' SEC_AND_PREFIX '), snap_flag=None)
+                elif is_anc:
+                    found = _query_anchor_tier(parts[0], parts[1], snap_flag=None)
                 else:
                     found = _query_tier(expression, None)
                 if found:
@@ -766,9 +808,12 @@ def find(index: Path, query: str, scope='root', limit=6, budget=None, as_json=Fa
                 out_rows, out_exprs, out_mode, out_conj = [], {}, 'tutti i termini', 0
                 for operator, parts, tier_mode in tier_list:
                     is_sec = operator in (' SEC_AND ', ' SEC_AND_PREFIX ')
-                    expression = (' AND '.join(parts) if is_sec else (parts[0] if operator == ' ANCHOR ' else operator.join(parts)))
+                    is_anc = operator == ' ANCHOR '
+                    expression = (parts[1] if is_anc else (' AND '.join(parts) if is_sec else operator.join(parts)))
                     if is_sec:
                         found = _query_section_tier(expression, is_prefix=(operator == ' SEC_AND_PREFIX '), snap_flag=snap_flag)
+                    elif is_anc:
+                        found = _query_anchor_tier(parts[0], parts[1], snap_flag=snap_flag)
                     else:
                         found = _query_tier(expression, snap_flag)
                     if found:

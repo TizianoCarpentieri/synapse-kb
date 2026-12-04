@@ -210,6 +210,14 @@ filesystem:
   (including adversarial `forbidden_paths` checks) plus `--toolset` MCP /
   `SynapseClient` handover and `events --verify`. Linked concisely from
   [AGENTS.md](AGENTS.md) Step 4 and Step 8 while keeping solo onboarding fast.
+- **Natural-language & spoken-query recall hardening (`atlas_core/common.py`, `atlas_core/view.py`):**
+  added a decoupled `QUERY_STOP` set (Italian/English conversational possessives
+  and modals stripped only in `query_words()` with accent folding, leaving
+  `STOP`/`DOMAIN_GENERIC` and graph Policy v4 invariant) and upgraded Tier
+  `ANCHOR` to union up to 3 rarest selective anchors and rescore the bounded
+  candidate set with unbiased single-occurrence FTS5 `bm25()`, preventing a
+  single low-DF off-vocabulary word from hijacking multi-term queries while
+  preserving two-phase `is_snapshot` demotion (R1) and role `[visibility]`.
 
 ## 0.5.0 — 2026-11-26
 

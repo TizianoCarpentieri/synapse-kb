@@ -335,6 +335,32 @@ class EdgeCases(unittest.TestCase):
             result = find(self.idx, query, all_matches=True, as_json=True)
             self.assertEqual([r['fonte'] for r in result['risultati']], ['cpp.txt'])
 
+    def test_markdown_strips_embedded_base64_images(self):
+        huge_b64 = 'QUFB' * 12000  # 48 KiB > 32 KiB readline chunk
+        md = (
+            '# Guida Resi\n\n'
+            'Puoi restituire il prodotto entro 30 giorni.\n\n'
+            '![schema reso][image1]\n'
+            f'Vedi ![diagramma](data:image/png;base64,{huge_b64}) qui.\n\n'
+            '```txt\n'
+            '[demo]: <data:image/png;base64,KEPTINFENCE>\n'
+            '```\n\n'
+            '# Dopo Immagine\n'
+            'Testo finale verificabile.\n\n'
+            f'[image1]: <data:image/png;base64,{huge_b64}>\n'
+        )
+        put(self.root / 'doc.md', md)
+        build(self.root)
+        txt = read(self.idx, ['doc.md'], as_json=True)[0]['testo']
+        self.assertIn('Puoi restituire il prodotto entro 30 giorni.', txt)
+        self.assertIn('Testo finale verificabile.', txt)
+        self.assertIn('![diagramma]', txt)
+        self.assertIn('KEPTINFENCE', txt)
+        self.assertNotIn('QUFBQUFB', txt)
+        self.assertFalse(find(self.idx, 'QUFBQUFB', as_json=True)['risultati'])
+        info = report(self.idx)['fonti'][0]
+        self.assertTrue(any('immagini base64' in w for w in info['warnings']), info['warnings'])
+
 
 if __name__ == '__main__':
     unittest.main()
