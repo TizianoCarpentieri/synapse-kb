@@ -6,9 +6,15 @@
   server is stdio only, without authentication, checked against one client;
   subscriptions follow protocol revisions up to 2025-06-18.
 - One source root per workspace. Sources on another drive may use absolute paths;
-  moving the workspace and sources independently requires configuration review.
-- The generated launcher references the repository location. It is a convenience,
-  not a self-contained binary; use the portable executable when transferring.
+  moving the workspace and external sources independently requires configuration
+  review. For cross-PC portable workspaces, keep sources in `WORKSPACE/documents/`
+  (`source = "documents"`).
+- The generated `atlas.py` launcher checks `SYNAPSE_KB_DIR` first (directory or
+  direct `atlas.py` / `atlas.pyz` path) and embeds the original engine path as
+  a fallback. It is a convenience launcher, not a self-contained binary: when
+  transferring a workspace to another machine, set `SYNAPSE_KB_DIR` or invoke
+  the portable `dist/atlas.pyz` bundle directly (`pypdf` is bundled; legacy
+  `.xls` files still require `xlrd` in Python).
 - Normalized text and bounded passages are stored locally. This is indexing and
   segmentation, even though embeddings and model-based rewrites are absent.
 - Lexical search does not translate, understand unseen zero-shot paraphrases, or

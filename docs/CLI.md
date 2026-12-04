@@ -4,8 +4,10 @@ Run `python atlas.py COMMAND --help` for complete options. `python atlas.pyz`
 and the installed `synapse-kb` entry point use the same parser.
 
 From the repository, pass `--workspace workspaces/main`. From the initialized
-workspace, use its `python atlas.py` launcher. For advanced existing Atlas layouts,
-`--indice PATH` / `--index PATH` selects an explicit index.
+workspace, use its `python atlas.py` launcher (which checks `SYNAPSE_KB_DIR`
+before falling back to the original engine path, making cross-PC transfers work
+without regenerating the launcher), or run `python path/to/atlas.pyz COMMAND --workspace PATH`.
+For advanced existing Atlas layouts, `--indice PATH` / `--index PATH` selects an explicit index.
 
 | English | Italian | Purpose |
 |---|---|---|
@@ -364,6 +366,10 @@ from `tools/list`, `resources/list`, `tools/call` and `resources/read`). Example
 {"mcpServers": {"synapse-kb": {"command": "python",
   "args": ["/absolute/path/to/atlas.py", "serve", "--workspace", "/absolute/path/to/workspaces/main"]}}}
 ```
+
+For workspace-local configs (such as `.mcp.json` launched with `cwd` set to the
+workspace folder), `"args": ["atlas.py", "serve", ...]` invokes the workspace
+launcher directly and respects `SYNAPSE_KB_DIR` across machines.
 
 Tools: consult, overview, study, define_lens, record_reading, revoke_facts,
 insights, add_insight, answer_insight, guide, search, read, explore,

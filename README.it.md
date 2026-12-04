@@ -134,3 +134,7 @@ python -m build
 
 Licenza MIT · Avvisi terze parti in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 I documenti indicizzati restano di proprietà dei rispettivi titolari.
+Per workspace portabili tra più PC, mantieni i sorgenti in `WORKSPACE/documents/`
+(`source = "documents"`) e imposta `SYNAPSE_KB_DIR` sulla cartella `synapse-kb`
+o su `dist/atlas.pyz` (che include motore e `pypdf`; per vecchi `.xls` resta
+necessario `xlrd`).

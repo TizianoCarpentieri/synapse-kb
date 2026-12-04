@@ -210,6 +210,13 @@ filesystem:
   (including adversarial `forbidden_paths` checks) plus `--toolset` MCP /
   `SynapseClient` handover and `events --verify`. Linked concisely from
   [AGENTS.md](AGENTS.md) Step 4 and Step 8 while keeping solo onboarding fast.
+- **Portable cross-PC launcher, auto-compaction, & onboarding docs (`atlas_core/workspace.py`, `atlas_core/index.py`, `atlas_core/tables.py`, `docs/ONBOARDING.md`, `AGENTS.md`):**
+  workspace `atlas.py` launchers check `SYNAPSE_KB_DIR` (directory or direct
+  `atlas.py` / `atlas.pyz` path) before falling back to the init-time engine
+  path; `index.py` and `tables.py` automatically optimize/vacuum deleted FTS5
+  tombstones and large dead freelist pages on `update`; and onboarding/CLI
+  guides document autonomous `source = "documents"` workspaces, `SYNAPSE_KB_DIR`
+  resolution, and `dist/atlas.pyz` usage across machines.
 - **Natural-language & spoken-query recall hardening (`atlas_core/common.py`, `atlas_core/view.py`):**
   added a decoupled `QUERY_STOP` set (Italian/English conversational possessives
   and modals stripped only in `query_words()` with accent folding, leaving

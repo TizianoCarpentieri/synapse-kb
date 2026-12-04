@@ -212,7 +212,11 @@ python -m build
 ```
 
 `dist/atlas.pyz` bundles the entire engine and `pypdf` into one portable file
-(no package installation needed on the target machine; keep license notices).
+(no package installation needed on the target machine; keep license notices —
+legacy `.xls` spreadsheets still require `xlrd` if present). For cross-PC
+portable workspaces, keep sources in `WORKSPACE/documents/` (`source = "documents"`)
+and set `SYNAPSE_KB_DIR` to your `synapse-kb` folder or `atlas.pyz` path so each
+workspace's `atlas.py` launcher resolves cleanly on any machine.
 An editable or wheel install exposes the `synapse-kb` CLI (`pip install ".[pdf]"`).
 
 MIT License · Third-party notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

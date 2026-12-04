@@ -35,14 +35,57 @@ The terminal `init` wizard is an alternative, not an LLM conversation itself.
 `atlas.toml` stores schema, source location, indexing profile and exclusions.
 Paths on the same drive are relative; a source on another Windows drive uses an
 absolute path and must be reconfigured when moved. `RULES.md` contains the user's
-chosen rules, separate from source evidence. A generated `atlas.py` launcher
-points to the original tool location; regenerate or edit that launcher if the
-repository moves. The portable executable can replace the launcher.
+chosen rules, separate from source evidence.
 
-Keep a workspace outside an existing source folder. A new empty or demo source
-lives under `workspace/documents/`; its index is a sibling, not inside the sources.
-Each workspace connects one source root. Use a common parent folder with exclusions
-or separate workspaces for multiple roots. There is no federation in this alpha.
+### Portable cross-PC workspaces (`source = "documents"` & `SYNAPSE_KB_DIR`)
+
+Keep a workspace outside an external source folder when indexing a live
+directory on one machine. Each workspace connects one source root (use a common
+parent folder with exclusions or separate workspaces for multiple roots; there is
+no federation in this alpha).
+
+For a **self-contained, cross-PC portable workspace** (e.g. synced or copied
+between machines without breaking `load_workspace()` or `check_source()`):
+
+- Place the source files inside `WORKSPACE/documents/` (`init --empty` or
+  pre-populate `WORKSPACE/documents/` and run `init --source "WORKSPACE/documents"`),
+  so `atlas.toml` stores `source = "documents"` and `_atlas/atlas.sqlite` stores
+  `meta.root = "../documents"`. Because both paths are internal to the workspace,
+  moving or copying the workspace folder to another directory or PC preserves
+  every hash check (`check_source()`) and needs zero path reconfiguration.
+- If `WORKSPACE/documents/` is a snapshot copy of files maintained in an
+  upstream folder or Git repository, upstream edits do not propagate
+  automatically: copy updated source files into `WORKSPACE/documents/` before
+  running `update`.
+- If migrating an existing external-source workspace into `WORKSPACE/documents/`
+  while keeping existing notes, bridges, event history, and telemetry in `_atlas/`,
+  create a fresh workspace unless you also align both `atlas.toml`
+  (`source = "documents"`) and `atlas.sqlite` `meta.root` (`"../documents"`),
+  because `index.py` refuses to `update` an index whose recorded `root` resolves
+  to a different folder.
+
+For the **engine executable / launcher**:
+
+- `init` writes a small `WORKSPACE/atlas.py` launcher that supplies `--workspace`
+  automatically from any working directory. It checks the `SYNAPSE_KB_DIR`
+  environment variable first (accepting either a `synapse-kb` repository folder
+  containing `atlas.py` / `atlas.pyz`, or a direct path to `atlas.py` / `atlas.pyz`),
+  and otherwise falls back to the engine path recorded when the workspace was
+  initialized (exiting with status `2` and a setup message if that path is absent).
+- When transferring a workspace to another machine where the repository lives in a
+  different path, you do **not** need to edit or regenerate `WORKSPACE/atlas.py`:
+  set `SYNAPSE_KB_DIR` once in that machine's environment (pointing to your local
+  `synapse-kb` checkout or `atlas.pyz`), or invoke the portable archive directly:
+  `python path/to/atlas.pyz COMMAND --workspace "WORKSPACE"`.
+- `dist/atlas.pyz` (`python pack.py`) bundles `atlas_core` and `pypdf` into a
+  single file with no `pip install` needed for prose or `.pdf` extraction; if a
+  collection includes legacy `.xls` spreadsheets, `xlrd` must still be installed
+  in that machine's Python environment.
+
+In MCP host configs (such as `.mcp.json` launched with `cwd` set to the
+workspace folder), `"command": "python"` with `"args": ["atlas.py", "serve", ...]`
+uses the workspace launcher directly and inherits `SYNAPSE_KB_DIR` from the host
+environment when present.
 
 ## Guidance by branch
 

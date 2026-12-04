@@ -45,7 +45,9 @@ fast solo path in `AGENTS.md` is sufficient.
    If `pypdf_install_needed` or `xlrd_install_needed` is true, offer and run the
    exact `install_commands` reported (`pypdf==6.21.1` / `xlrd==2.0.1`) before
    building the index. Note that scanned PDFs still require OCR.
-2. **Create the workspace** outside the documents folder:
+2. **Create the workspace** outside any external documents folder (or keep files
+   inside `WORKSPACE/documents/` with `source = "documents"` for cross-PC
+   portable workspaces; launchers also honor `SYNAPSE_KB_DIR`):
    ```sh
    python atlas.py init --workspace "WORKSPACE" --source "DOCUMENTS"
    ```

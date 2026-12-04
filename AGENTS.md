@@ -21,8 +21,8 @@ You need a shell and local files. If you can only chat, say so plainly, tell
 the user they need an agent that can run commands on their computer, and stop.
 
 **Step 0 — get the tool.** If you only have the link, clone it (or download and
-unpack the zip, or use `dist/atlas.pyz`) into a folder for tools, not into the
-user's documents:
+unpack the zip, or use `dist/atlas.pyz`, which bundles the engine and `pypdf`)
+into a folder for tools, not into the user's documents:
 `git clone https://github.com/TizianoCarpentieri/synapse-kb.git`. Then run
 `python atlas.py doctor` there. Python 3.11+ with SQLite FTS5 is required.
 
@@ -45,14 +45,22 @@ guidance attaches. Do not reorganise an existing folder unless they ask.
 **Step 2 — the workspace.** It is a separate small folder holding the index,
 rules, optional roles, guidance, bridges and notes. Ask where to create it, and
 propose a new folder next to the documents (for `…/Docs`, `…/Docs-kb`). It
-must be new or empty, outside the documents folder and preferably outside this
-repository.
+must be new or empty, outside any external documents folder and preferably
+outside this repository. If the user wants a **self-contained workspace portable
+across PCs**, place (or copy) the source files inside `WORKSPACE/documents/` so
+`atlas.toml` uses `source = "documents"` and `check_source()` never depends on
+external folder trees (note: copy upstream updates into `WORKSPACE/documents/`
+before running `update`).
 
 **Step 3 — create it.**
 `python atlas.py init --workspace "WORKSPACE" --source "DOCUMENTS"`
-(`--empty` for a new collection: documents then go in `WORKSPACE/documents`;
-`--demo` for the demo). From here on use the launcher it wrote, which works
-from any directory: `python "WORKSPACE/atlas.py" COMMAND`.
+(`--empty` for a new collection under `WORKSPACE/documents/`; `--demo` for the
+demo; or pre-populate `WORKSPACE/documents/` and pass `--source "WORKSPACE/documents"`).
+From here on use the launcher it wrote, which works from any directory:
+`python "WORKSPACE/atlas.py" COMMAND`. The launcher checks `SYNAPSE_KB_DIR` first
+(a `synapse-kb` folder or direct `atlas.py` / `atlas.pyz` path) before falling
+back to the original tool path — so on another PC just set `SYNAPSE_KB_DIR` once,
+or run `python path/to/atlas.pyz COMMAND --workspace "WORKSPACE"` directly.
 
 **Step 4 — inspect what was read and adapt setup.** Run
 `python "WORKSPACE/atlas.py" doctor`. Its `setup.next` field names the next
@@ -108,6 +116,12 @@ governance & knowledge-graph console; or `export --role NAME --output DIR` for
 a physically filtered shareable bundle) and the `obsidian` folder beside it.
 
 **Step 8 — hand over (and low-latency / calibration options).**
+- **Cross-PC portability**: for workspaces copied or synced between machines,
+  keep sources in `WORKSPACE/documents/` (`source = "documents"`) and set the
+  `SYNAPSE_KB_DIR` environment variable once per machine (pointing to the local
+  `synapse-kb` checkout or `dist/atlas.pyz`) so `WORKSPACE/atlas.py` and MCP
+  configs (`python atlas.py serve ...` from the workspace folder) resolve
+  cleanly without regenerating launchers.
 - **Everyday chat/CLI**: open `WORKSPACE` with an agent in a new session; its
   `AGENTS.md` explains consulting. Never promise automatic `AGENTS.md` loading:
   give the fallback sentence *"Read AGENTS.md in this folder and use it to
